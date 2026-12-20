@@ -848,3 +848,127 @@ fn saved_sessions_preserve_view_options_and_accept_legacy_sessions() {
     assert_eq!(restored.includes, ["*.rs"]);
     assert_eq!(restored.left, "old-left");
 }
+
+#[test]
+fn context_merges_overlaps_and_never_selects_an_unchanged_row() {
+    let left = (0..20).map(|n| format!("{n}\n")).collect::<String>();
+    let right = format!("extra\n{}", left.replace("5\n", "five\n"));
+    let model = engine::compare([left, right], &Default::default()).unwrap();
+    assert_eq!(model.changed_rows(0), [0, 6, 16]);
+    let context = model.changed_rows(3);
+    assert_eq!(context, (0..10).chain(13..20).collect::<Vec<_>>());
+    assert_eq!(model.block_at(0), Some(0));
+    assert_eq!(model.block_at(6), Some(1));
+    assert_eq!(model.block_at(7), None);
+    assert_eq!(model.block_at(20), None);
+    let equal = engine::compare(["a".into(), "a".into()], &Default::default()).unwrap();
+    assert!(equal.changed_rows(3).is_empty());
+}
+
+#[gpui_kit::test]
+fn context_keyboard_selection_clears_copy_target_on_equal_rows(cx: &mut TestAppContext) {
+    let (handle, page) = open(cx, fixture(80));
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| w.click("context", cx))
+        .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("row", 3usize), cx);
+        assert_eq!(page.read(cx).current, Some(0));
+        w.press("down", cx);
+        assert_eq!(page.read(cx).current, None);
+        w.press("ctrl-shift-right", cx);
+        assert!(!page.read(cx).dirty());
+        w.press("f7", cx);
+        assert_eq!(page.read(cx).current, Some(1));
+        w.press("shift-f7", cx);
+        assert_eq!(page.read(cx).current, Some(0));
+        w.click("different", cx);
+        assert_eq!(page.read(cx).current, Some(0));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn gutter_copies_only_clicked_block_and_undo_restores_target(cx: &mut TestAppContext) {
+    let left = "first\ncommon\nlast\n";
+    let right = "old\ncommon\n";
+    let (handle, page) = open(
+        cx,
+        engine::compare([left.into(), right.into()], &Default::default()).unwrap(),
+    );
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("block-copy", 3usize), cx);
+        let editor = page.read(cx).editors[1].clone();
+        assert_eq!(editor.read(cx).value().as_ref(), "old\ncommon\nlast\n");
+        w.render_frame(cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            cx,
+        );
+        assert_eq!(editor.read(cx).value().as_ref(), right);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_grid_opens_once_and_escape_returns_to_the_session(cx: &mut TestAppContext) {
+    use super::{settings::Settings, Desktop};
+    use gpui_kit::component::WindowExt;
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Settings::default());
+    });
+    let handle = cx.open_window(size(px(900.), px(620.)), |w, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vec![], w, cx));
+        Root::new(desktop, w, cx)
+    });
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("settings", cx);
+        Settings::open(w, cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert!(w.has_active_dialog(cx));
+        let bounds = |id: &'static str| w.find(id).bounds();
+        assert_eq!(bounds("light").top(), bounds("dark").top());
+        assert!(bounds("light").left() < bounds("dark").left());
+        assert_eq!(bounds("zh").top(), bounds("ko").top());
+        assert!(bounds("zh").top() < bounds("es").top());
+        assert_eq!(bounds("zh").left(), bounds("es").left());
+        w.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| assert!(!w.has_active_dialog(cx)))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_pairs_receive_defaults_while_restored_specs_remain_unchanged(cx: &mut TestAppContext) {
+    use super::{settings::Settings, Desktop};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(
+            toml::from_str::<Settings>("ignore_case = true\nignore_crlf = true").unwrap(),
+        );
+    });
+    let handle = cx.open_window(size(px(900.), px(620.)), |w, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vec![Spec::default()], w, cx));
+        desktop.update(cx, |d, cx| {
+            d.open_pair(String::new(), String::new(), w, cx);
+            assert!(!d.tabs[0].read(cx).spec.opts.ignore_case);
+            assert!(d.tabs[1].read(cx).spec.opts.ignore_case);
+            assert!(d.tabs[1].read(cx).spec.opts.ignore_crlf);
+        });
+        Root::new(desktop, w, cx)
+    });
+    settle(cx, handle);
+}

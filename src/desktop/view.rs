@@ -7,20 +7,57 @@ fn tool(
     label: &'static str,
     active: bool,
     enabled: bool,
+    width: f32,
     cx: &App,
 ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    use gpui_kit::component::{kbd::Kbd, tooltip::Tooltip};
     let t = cx.theme();
+    let label = tr(label);
+    let shortcut = move || match id {
+        "prev-diff" => Some("Shift+F7".into()),
+        "next-diff" => Some("F7".into()),
+        "to-left" => Some("Ctrl+Shift+←".into()),
+        "to-right" => Some("Ctrl+Shift+→".into()),
+        "all" | "different" | "same" | "context" | "left-only" | "right-only" | "find"
+        | "reload" => {
+            let key = match id {
+                "all" => "1",
+                "different" => "2",
+                "same" => "3",
+                "context" | "left-only" => "4",
+                "right-only" => "5",
+                "find" => "F",
+                _ => "R",
+            };
+            Some(format!(
+                "{}{key}",
+                if cfg!(target_os = "macos") {
+                    "⌘"
+                } else {
+                    "Ctrl+"
+                }
+            ))
+        }
+        _ => None,
+    };
+    let compact = width < 52.;
     div()
         .id(id)
+        .tooltip(move |w, cx| {
+            Tooltip::new(label)
+                .key_binding(shortcut().map(Kbd::label))
+                .build(w, cx)
+        })
         .test_support()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .min_w(px(56.))
-        .px_2()
-        .h(px(47.))
+        .min_w(px(width.min(56.)))
+        .max_w(px(width))
+        .px_1()
+        .h(px(if compact { 32. } else { 47. }))
         .rounded_md()
         .gap_1()
         .text_size(px(11.))
@@ -34,7 +71,9 @@ fn tool(
                 .hover(|d| d.bg(rgb(0x4288cf).opacity(0.18)))
         })
         .child(icon(name))
-        .child(tr(label))
+        .when(!compact, |d| {
+            d.child(div().max_w(px(width - 8.)).truncate().child(label))
+        })
 }
 fn separator(cx: &App) -> Div {
     div()
@@ -48,13 +87,33 @@ impl Page {
     fn toolbar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let kind = self.spec.kind;
         let dir = kind == Kind::Dir;
+        // Leave room for separators and gaps. On small windows keep every
+        // action reachable, with its full label and shortcut in the tooltip.
+        let count = match kind {
+            Kind::Diff => 15,
+            Kind::Dir => 14,
+            Kind::Merge => 16,
+            Kind::Hex | Kind::Csv => 11,
+            Kind::Patch => 10,
+            Kind::Edit | Kind::Image => 4,
+            _ => 10,
+        };
+        let budget = (f32::from(self.last_viewport.width) - 72.) / count as f32 - 4.;
+        let width = if budget < 65. {
+            budget.clamp(28., 36.)
+        } else {
+            budget
+        };
+        let tool = |id, name: &str, label, active, enabled, cx: &App| {
+            tool(id, name, label, active, enabled, width, cx)
+        };
         let has = self.model.as_ref().is_some_and(|m| !m.changes.is_empty()) && !self.stale;
         let can_copy = if matches!(kind, Kind::Csv | Kind::Hex) {
-            self.grid.cursor.is_some()
+            self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty)
         } else if dir {
             !self.grid.selected.is_empty() && !self.spec.paths().contains(&"")
         } else {
-            has && self.current.is_some() && self.filter != 2
+            has && self.current.is_some() && self.filter != 2 && self.editable() && !self.locked
         };
         let can_nav = if self.text() {
             has && self.filter != 2
@@ -72,7 +131,7 @@ impl Page {
             )
             .flex()
             .items_center()
-            .h(px(56.))
+            .h(px(if width < 52. { 42. } else { 56. }))
             .flex_shrink_0()
             .px_2()
             .gap_1()
@@ -109,27 +168,32 @@ impl Page {
                         ("all", "list", "全部"),
                         ("different", "diff", "差异"),
                         ("same", "equal", "相同"),
-                        ("left-only", "panel-left", "仅左侧"),
+                        if self.text() {
+                            ("context", "list-collapse", "上下文")
+                        } else {
+                            ("left-only", "panel-left", "仅左侧")
+                        },
                         ("right-only", "panel-right", "仅右侧"),
                     ]
                     .into_iter()
-                    .take(if dir { 5 } else { 3 })
+                    .take(if dir {
+                        5
+                    } else if self.text() {
+                        4
+                    } else {
+                        3
+                    })
                     .enumerate()
                     .map(|(i, (id, name, label))| {
-                        tool(id, name, label, self.filter == i, !self.stale, cx).on_click(
-                            cx.listener(move |this, _, w, cx| {
-                                if this.stale {
-                                    return;
-                                }
-                                if this.text() {
-                                    this.find = false
-                                }
-                                this.filter = i;
-                                this.mark(None, cx);
-                                this.apply_filter(cx);
-                                this.focus.focus(w, cx)
-                            }),
+                        tool(
+                            id,
+                            name,
+                            label,
+                            self.filter == i,
+                            !self.stale && !self.loading,
+                            cx,
                         )
+                        .on_click(cx.listener(move |this, _, w, cx| this.set_filter(i, w, cx)))
                     }),
                 )
                 .child(separator(cx))
@@ -341,7 +405,7 @@ impl Page {
             .when(
                 !matches!(
                     kind,
-                    Kind::Edit | Kind::Patch | Kind::Merge | Kind::FolderMerge
+                    Kind::Edit | Kind::Patch | Kind::Merge | Kind::FolderMerge | Kind::FindFiles
                 ),
                 |d| {
                     d.child(
@@ -358,6 +422,10 @@ impl Page {
                                 return;
                             }
                             std::mem::swap(&mut this.spec.left, &mut this.spec.right);
+                            this.spec.member.swap(0, 1);
+                            if let Some(text) = &mut this.spec.initial_text {
+                                text.swap(0, 1);
+                            }
                             this.reload(w, cx)
                         })),
                     )
@@ -402,9 +470,9 @@ impl Page {
                             }
                         } else if path.is_empty() {
                             if side == 0 {
-                                "选择左侧…"
+                                tr("选择左侧…")
                             } else {
-                                "选择右侧…"
+                                tr("选择右侧…")
                             }
                         } else {
                             path
@@ -413,7 +481,7 @@ impl Page {
                         let member_title =
                             (!member.is_empty()).then(|| format!("{title} / {member}"));
                         let title = member_title.as_deref().unwrap_or(title);
-                        let available = (f32::from(self.last_width)
+                        let available = (f32::from(self.last_viewport.width)
                             / if k == Kind::Edit { 1. } else { 2. }
                             - 100.)
                             .max(100.);
@@ -432,13 +500,14 @@ impl Page {
                         let src = &self.sources[side].file;
                         let info = if self.text() && self.model.is_some() {
                             format!(
-                                "{}     {}     {} 行",
+                                "{}     {}     {} {}",
                                 src.encoding.name(),
                                 if src.text.contains("\r\n") {
                                     "CRLF"
                                 } else {
                                     "LF"
                                 },
+                                tr("行数"),
                                 if k == Kind::Edit {
                                     self.editors[side].read(cx).text().lines_len()
                                 } else {
@@ -446,9 +515,9 @@ impl Page {
                                 }
                             )
                         } else if side == 0 {
-                            "左侧".into()
+                            tr("左侧").into()
                         } else {
-                            "右侧".into()
+                            tr("右侧").into()
                         };
                         div()
                             .flex()
@@ -525,6 +594,203 @@ impl Page {
                     }),
             )
     }
+    fn block_arrow(&self, index: usize, to: usize, cx: &Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::button::{Button, ButtonVariants};
+        let delete = self
+            .model
+            .as_ref()
+            .is_some_and(|m| m.changes[index].lines[1 - to].is_empty());
+        let (name, label) = match (to, delete) {
+            (0, true) => ("minus", "删除左侧差异块"),
+            (_, true) => ("minus", "删除右侧差异块"),
+            (0, false) => ("arrow-left", "复制到左侧"),
+            _ => ("arrow-right", "复制到右侧"),
+        };
+        Button::new(("block-copy", index * 2 + to))
+            .ghost()
+            .xsmall()
+            .size(px(20.))
+            .tab_stop(false)
+            .text_color(rgb(if cx.theme().is_dark() {
+                0x94c2ff
+            } else {
+                0x216ab7
+            }))
+            .when(delete, |d| d.text_color(rgb(0xe15d52)))
+            .icon(icon(name).size(px(16.)))
+            .accessibility_label(tr(label))
+            .tooltip(tr(label))
+            .on_click(cx.listener(move |p, _, w, cx| {
+                if p.stale || p.model.as_ref().is_none_or(|m| index >= m.changes.len()) {
+                    return;
+                }
+                p.mark(Some(index), cx);
+                p.transfer(to, w, cx);
+            }))
+    }
+
+    fn copy_gutter(&self, from: usize, cx: &Context<Self>) -> Div {
+        let gutter = div()
+            .relative()
+            .w(px(24.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(chrome(cx))
+            .border_r_1()
+            .border_color(cx.theme().border);
+        if self.stale || self.locked || !self.editable() {
+            return gutter;
+        }
+        let Some(model) = &self.model else {
+            return gutter;
+        };
+        let editors = self.editors.each_ref().map(|e| e.read(cx));
+        let Some(height) = editors[from].line_height() else {
+            return gutter;
+        };
+        let pad = gpui_kit::component::Size::default().input_py();
+        let top = f64::from(f32::from(pad)) + editors[from].scroll_y_f64();
+        let bottom = f64::from(f32::from(editors[from].input_bounds().size.height));
+        let line = f64::from(f32::from(height));
+        // Use the filled side for an insertion or deletion. Spacers and wrapping
+        // mean the aligned file row alone cannot predict the screen position.
+        let y = |b: &engine::Block| {
+            let side = usize::from(b.lines[0].is_empty());
+            let row = editors[side]
+                .display_map()
+                .buffer_line_to_display_row(b.lines[side].start);
+            row as f64 * line + top
+        };
+        let first = model.changes.partition_point(|b| y(b) + line <= 0.);
+        gutter.children(
+            model
+                .changes
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take_while(|(_, b)| y(b) < bottom)
+                .map(|(i, b)| {
+                    div()
+                        .absolute()
+                        .top(px(y(b) as f32))
+                        .w_full()
+                        .h(height)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(self.current == Some(i), |d| {
+                            d.bg(rgb(0x3985db).opacity(0.20))
+                        })
+                        .child(self.block_arrow(i, 1 - from, cx))
+                }),
+        )
+    }
+
+    fn text_row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let row = self.grid.visible[i];
+        let model = self.model.as_ref().unwrap();
+        let pair = model.pairs[row];
+        let arrow = if self.editable() && !self.locked && !self.stale {
+            model.block_at(row).filter(|&b| model.changes[b].row == row)
+        } else {
+            None
+        };
+        let selected = self.grid.selected.contains(&i);
+        let gap = i > 0 && row != self.grid.visible[i - 1] + 1;
+        let tag = pair.left.map_or(Tag::Insert, |line| model.tags[0][line]);
+        let color = match tag {
+            Tag::Equal => t.border,
+            Tag::Delete => rgb(0xe15d52).into(),
+            Tag::Insert => rgb(0x27996a).into(),
+            Tag::Replace => rgb(0xd79d30).into(),
+        };
+        div()
+            .id(("row", i))
+            .test_support()
+            .w_full()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .border_l_2()
+            .border_color(color)
+            .when(tag != Tag::Equal, |d| d.bg(color.opacity(0.14)))
+            .when(gap, |d| d.border_t_1().border_color(t.muted_foreground))
+            .when(selected, |d| d.bg(rgb(0x3485eb).opacity(0.24)))
+            .when(!selected, |d| d.hover(|d| d.bg(t.accent)))
+            .children(
+                [pair.left, pair.right]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(side, line)| {
+                        let mut cell = div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .border_r_1()
+                            .border_color(t.border);
+                        if self.spec.kind == Kind::Diff {
+                            cell = cell.child(
+                                div()
+                                    .w(px(24.))
+                                    .flex()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when_some(arrow, |d, b| {
+                                        d.child(self.block_arrow(b, 1 - side, cx))
+                                    }),
+                            );
+                        }
+                        if let Some(line) = line {
+                            let text = self.editors[side].read(cx).text();
+                            if line < text.lines_len() {
+                                cell = cell
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(60.))
+                                            .pr_3()
+                                            .text_right()
+                                            .text_size(px(12.))
+                                            .text_color(t.muted_foreground)
+                                            .child((line + 1).to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(t.mono_font_family.clone())
+                                            .child(text.slice_line(line).to_string()),
+                                    );
+                            }
+                        }
+                        cell
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |p, e: &MouseDownEvent, w, cx| {
+                    if p.stale {
+                        return;
+                    }
+                    p.focus.focus(w, cx);
+                    p.side = usize::from(e.position.x > w.viewport_size().width / 2.);
+                    p.grid.select(
+                        i,
+                        e.modifiers.shift,
+                        e.modifiers.control || e.modifiers.platform,
+                    );
+                    p.mark_filtered_row(cx);
+                    if e.click_count == 2 {
+                        p.open_row(i, w, cx)
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
     fn editors_view(&self, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         div()
@@ -536,33 +802,48 @@ impl Page {
             .children(
                 (0..if self.spec.kind == Kind::Edit { 1 } else { 2 }).map(|side| {
                     div()
-                        .id(("pane", side))
+                        .flex()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .when(self.vertical, |d| d.border_b_1())
-                        .when(!self.vertical, |d| d.border_r_1())
-                        .border_color(t.border)
+                        .when(self.spec.kind == Kind::Diff && !self.vertical, |d| {
+                            d.child(self.copy_gutter(side, cx))
+                        })
                         .child(
-                            Editor::new(&self.editors[side])
-                                .h_full()
-                                .w_full()
-                                .bordered(false)
-                                .text_size(px(14.))
-                                .readonly(!self.editable() || self.locked)
-                                .aria_label(if side == 0 { "左侧" } else { "右侧" }),
+                            div()
+                                .id(("pane", side))
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .when(self.vertical, |d| d.border_b_1())
+                                .when(!self.vertical, |d| d.border_r_1())
+                                .border_color(t.border)
+                                .child(
+                                    Editor::new(&self.editors[side])
+                                        .h_full()
+                                        .w_full()
+                                        .bordered(false)
+                                        .text_size(px(14.))
+                                        .readonly(!self.editable() || self.locked)
+                                        .aria_label(tr(if side == 0 {
+                                            "左侧"
+                                        } else {
+                                            "右侧"
+                                        })),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.stale || this.spec.kind == Kind::Edit {
+                                        return;
+                                    }
+                                    this.side = side;
+                                    let line =
+                                        this.editors[side].read(cx).cursor_position().line as usize;
+                                    let i = this.model.as_ref().and_then(|m| {
+                                        m.changes.iter().position(|b| b.lines[side].contains(&line))
+                                    });
+                                    this.mark(i, cx)
+                                })),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.stale || this.spec.kind == Kind::Edit {
-                                return;
-                            }
-                            this.side = side;
-                            let line = this.editors[side].read(cx).cursor_position().line as usize;
-                            let i = this.model.as_ref().and_then(|m| {
-                                m.changes.iter().position(|b| b.lines[side].contains(&line))
-                            });
-                            this.mark(i, cx)
-                        }))
                 }),
             )
             .when(
@@ -659,7 +940,7 @@ impl Page {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child("没有匹配的项目"),
+                    .child(tr("没有匹配的项目")),
             );
         }
         body.child(
@@ -676,6 +957,9 @@ impl Page {
     }
     fn row(&self, i: usize, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
+        if self.text() {
+            return self.text_row(i, cx);
+        }
         let r = &self.grid.data.rows[self.grid.visible[i]];
         let selected = self.grid.selected.contains(&i);
         let dir = self.spec.kind == Kind::Dir;
@@ -834,12 +1118,6 @@ impl Page {
                     let m = e.modifiers;
                     this.grid.select(i, m.shift, m.control || m.platform);
                     let index = this.grid.visible[i];
-                    if this.text() {
-                        this.current = this
-                            .model
-                            .as_ref()
-                            .and_then(|v| v.changes.iter().rposition(|b| b.row <= index))
-                    }
                     if e.click_count == 2 || this.grid.data.rows[index].group.is_some() {
                         this.open_row(i, w, cx)
                     }
@@ -892,25 +1170,29 @@ impl Page {
 }
 impl Render for Page {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.last_width != w.viewport_size().width {
-            self.last_width = w.viewport_size().width;
+        if self.last_viewport != w.viewport_size() {
+            self.last_viewport = w.viewport_size();
             self.refresh_alignment_next_frame(w, cx)
         }
         let t = cx.theme();
-        let summary = if self.loading {
-            "正在比较…".into()
-        } else if self.stale {
-            "正在更新差异…".into()
+        let summary = if self.loading || self.stale {
+            tr("正在比较…").into()
         } else if self.spec.kind == Kind::Edit {
-            "文本编辑".into()
+            tr("文本编辑").into()
         } else if let Some(m) = &self.model {
             let n = m.changes.len();
-            let index = self
-                .current
-                .map_or(String::new(), |i| format!("第 {} / ", i + 1));
+            use crate::i18n::{fmt, Key};
+            let count = self.current.map_or_else(
+                || fmt(Key::DiffBlocks, &[&n.to_string()]),
+                |i| fmt(Key::DiffCount, &[&(i + 1).to_string(), &n.to_string()]),
+            );
             format!(
-                "{index}{n} 处差异    仅左 {}    仅右 {}    修改 {}",
-                m.counts[0], m.counts[1], m.counts[2]
+                "{count}    {} {}    {} {}    {}",
+                tr("仅左侧"),
+                m.counts[0],
+                tr("仅右侧"),
+                m.counts[1],
+                fmt(Key::StatReplace, &[&m.counts[2].to_string()])
             )
         } else {
             self.grid.data.summary.clone()
@@ -928,9 +1210,9 @@ impl Render for Page {
                 .justify_center()
                 .text_color(t.muted_foreground)
                 .child(if self.loading {
-                    "正在比较…".into()
+                    tr("正在比较…").into()
                 } else if self.status.is_empty() {
-                    "点击上方路径选择左右两侧".into()
+                    tr("点击上方路径选择左右两侧").into()
                 } else {
                     self.status.clone()
                 })
@@ -1005,10 +1287,18 @@ impl Render for Page {
                     )
                 },
             )
-            .when(matches!(self.spec.kind, Kind::Dir | Kind::Diff), |d| {
-                d.on_action(cx.listener(|this, _: &CopyLeft, w, cx| this.transfer(0, w, cx)))
-                    .on_action(cx.listener(|this, _: &CopyRight, w, cx| this.transfer(1, w, cx)))
-            })
+            .when(
+                matches!(
+                    self.spec.kind,
+                    Kind::Dir | Kind::Diff | Kind::Csv | Kind::Hex
+                ),
+                |d| {
+                    d.on_action(cx.listener(|this, _: &CopyLeft, w, cx| this.transfer(0, w, cx)))
+                        .on_action(
+                            cx.listener(|this, _: &CopyRight, w, cx| this.transfer(1, w, cx)),
+                        )
+                },
+            )
             .when(self.spec.kind != Kind::Image, |d| {
                 d.on_action(cx.listener(|this, _: &FindInPage, w, cx| this.toggle_search(w, cx)))
             })
@@ -1115,9 +1405,9 @@ impl Render for Page {
                     .bg(chrome(cx))
                     .child(summary)
                     .child(div().flex_1().truncate().child(self.status.clone()))
-                    .when(self.dirty(), |d| d.child("● 未保存"))
+                    .when(self.dirty(), |d| d.child(format!("● {}", tr("未保存"))))
                     .when(!self.grid.selected.is_empty(), |d| {
-                        d.child(format!("已选 {} 项", self.grid.selected.len()))
+                        d.child(format!("{} {}", tr("选中"), self.grid.selected.len()))
                     })
                     .child(self.spec.kind.info().0),
             )

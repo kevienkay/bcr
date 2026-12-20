@@ -181,6 +181,30 @@ pub fn compare_aligned(
 }
 
 impl Model {
+    /// A context row between edits must never resolve to the previous edit.
+    pub fn block_at(&self, row: usize) -> Option<usize> {
+        let i = self
+            .changes
+            .partition_point(|b| b.row <= row)
+            .checked_sub(1)?;
+        let b = &self.changes[i];
+        (row - b.row < b.lines[0].len().max(b.lines[1].len())).then_some(i)
+    }
+
+    /// Expand both ends of each change, clipping and coalescing overlapping ranges.
+    pub fn changed_rows(&self, context: usize) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut end = 0;
+        for b in &self.changes {
+            let start = b.row.saturating_sub(context).max(end);
+            end = (b.row + b.lines[0].len().max(b.lines[1].len()))
+                .saturating_add(context)
+                .min(self.pairs.len());
+            rows.extend(start..end);
+        }
+        rows
+    }
+
     pub fn transfer(&self, index: usize, to: usize) -> (Range<usize>, String) {
         let block = &self.changes[index];
         let from = 1 - to;

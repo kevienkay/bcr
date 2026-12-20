@@ -318,6 +318,17 @@ impl Desktop {
         for s in specs {
             this.open(s, window, cx);
         }
+        window
+            .observe_window_appearance(|w, cx| {
+                if cx
+                    .try_global::<settings::Settings>()
+                    .is_some_and(settings::Settings::follows_system)
+                {
+                    Theme::sync_system_appearance(Some(w), cx);
+                    cx.refresh_windows();
+                }
+            })
+            .detach();
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |w, cx| {
             let close = weak.upgrade().is_none_or(|d| d.read(cx).can_quit(cx));
@@ -504,27 +515,20 @@ impl Desktop {
         }
         self.open(s, w, cx)
     }
+    fn open_pair(&mut self, left: String, right: String, w: &mut Window, cx: &mut Context<Self>) {
+        let mut spec = Spec::pair(left, right);
+        if let Some(settings) = cx.try_global::<settings::Settings>() {
+            settings.apply_defaults(&mut spec);
+        }
+        self.open(spec, w, cx);
+    }
     fn dropped(&mut self, files: &ExternalPaths, w: &mut Window, cx: &mut Context<Self>) {
         let mut paths = files
             .paths()
             .iter()
             .map(|p| p.to_string_lossy().into_owned());
         let Some(l) = paths.next() else { return };
-        if let Some(r) = paths.next() {
-            self.open(Spec::pair(l, r), w, cx)
-        } else if Path::new(&l).is_dir() {
-            self.open(
-                Spec {
-                    left: l,
-                    kind: Kind::Dir,
-                    ..Default::default()
-                },
-                w,
-                cx,
-            )
-        } else {
-            self.open(Spec::pair(l, String::new()), w, cx)
-        }
+        self.open_pair(l, paths.next().unwrap_or_default(), w, cx)
     }
     fn workspace(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
         let dialog = rfd::FileDialog::new().add_filter("工作空间", &["toml"]);
@@ -560,7 +564,16 @@ impl Desktop {
             }
         }
     }
-    fn home(&self, cx: &Context<Self>) -> Div {
+    fn home(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let width = w.viewport_size().width;
+        let columns = if width >= px(880.) {
+            4
+        } else if width >= px(715.) {
+            3
+        } else {
+            2
+        };
+        let scroll = w.viewport_size().height < px(200. + (12 / columns) as f32 * 100.);
         let t = cx.theme();
         div()
             .flex()
@@ -581,7 +594,7 @@ impl Desktop {
                             .font_weight(FontWeight::SEMIBOLD)
                             .px_2()
                             .py_2()
-                            .child("已保存的会话"),
+                            .child(tr("已保存的会话")),
                     )
                     .child(
                         div()
@@ -631,7 +644,7 @@ impl Desktop {
                                     div()
                                         .text_color(t.muted_foreground)
                                         .px_2()
-                                        .child("暂无保存的会话"),
+                                        .child(tr("暂无保存的会话")),
                                 )
                             }),
                     )
@@ -647,7 +660,7 @@ impl Desktop {
                                     .py_1()
                                     .rounded_md()
                                     .hover(|d| d.bg(t.accent))
-                                    .child(label)
+                                    .child(tr(label))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.workspace(i == 1, w, cx)
                                     }))
@@ -656,23 +669,28 @@ impl Desktop {
             )
             .child(
                 div()
+                    .id("session-types")
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .justify_center()
+                    .when(scroll, |d| d.overflow_y_scroll().py_4())
+                    .when(!scroll, |d| d.justify_center())
                     .items_center()
                     .gap_5()
                     .child(
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("新建会话"),
+                            .child(tr("新建会话")),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
-                            .max_w(px(600.))
+                            .w_full()
+                            .max_w(px(660.))
+                            .flex_shrink_0()
                             .justify_center()
                             .children(
                                 [
@@ -698,14 +716,15 @@ impl Desktop {
                                         .flex_col()
                                         .items_center()
                                         .justify_center()
-                                        .w(px(116.))
-                                        .h(px(98.))
+                                        .w(relative(1. / columns as f32))
+                                        .px_2()
+                                        .h(px(100.))
                                         .rounded_lg()
                                         .gap_3()
                                         .cursor_pointer()
                                         .hover(|d| d.bg(t.secondary))
                                         .child(icon(name).size(px(29.)).text_color(rgb(color)))
-                                        .child(title)
+                                        .child(div().text_center().h(px(40.)).child(title))
                                         .on_click(
                                             cx.listener(move |this, _, w, cx| {
                                                 this.choose(k, w, cx)
@@ -717,13 +736,15 @@ impl Desktop {
                     .child(
                         div()
                             .text_color(t.muted_foreground)
-                            .child("拖入两个文件或文件夹，直接开始比较"),
+                            .text_center()
+                            .px_3()
+                            .child(tr("拖入两个文件或文件夹，直接开始比较")),
                     ),
             )
     }
 }
 impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         div()
             .id("desktop")
@@ -735,6 +756,7 @@ impl Render for Desktop {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .on_drop(cx.listener(Self::dropped))
+            .on_action(cx.listener(|_, _: &Preferences, w, cx| settings::Settings::open(w, cx)))
             .on_action(cx.listener(|p, _: &SaveSession, w, cx| p.show_session_editor(w, cx)))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
                 windows::open_desktop(vec![], cx).detach_and_log_err(cx)
@@ -768,7 +790,7 @@ impl Render for Desktop {
                         if let Some(paths) = rfd::FileDialog::new().pick_files() {
                             let mut p = paths.iter().map(|v| v.to_string_lossy().into_owned());
                             if let Some(a) = p.next() {
-                                this.open(Spec::pair(a, p.next().unwrap_or_default()), w, cx)
+                                this.open_pair(a, p.next().unwrap_or_default(), w, cx)
                             }
                         }
                     }
@@ -804,7 +826,7 @@ impl Render for Desktop {
                             .when(self.active.is_none(), |d| d.bg(t.background))
                             .hover(|d| d.bg(t.accent))
                             .child(icon("house"))
-                            .child("主页")
+                            .child(tr("主页"))
                             .on_click(cx.listener(|this, _, w, cx| this.select(None, w, cx))),
                     )
                     .child(
@@ -855,7 +877,7 @@ impl Render for Desktop {
                             })),
                     )
                     .child(self.window_menu(cx))
-                    .child(self.settings_menu(cx))
+                    .child(self.settings_button())
                     .child(
                         div()
                             .id("theme")
@@ -903,7 +925,7 @@ impl Render for Desktop {
             .child(if let Some(i) = self.active {
                 self.tabs[i].clone().into_any_element()
             } else {
-                self.home(cx).into_any_element()
+                self.home(w, cx).into_any_element()
             })
     }
 }
@@ -912,6 +934,7 @@ gpui_kit::actions!(
     bcr,
     [
         Quit,
+        Preferences,
         NewWindow,
         MoveTab,
         MergeWindows,
@@ -933,6 +956,7 @@ gpui_kit::actions!(
     ]
 );
 pub fn run(args: &GuiArgs) -> i32 {
+    let startup = settings::StartupLanguage(crate::i18n::current());
     let settings = settings::Settings::load();
     settings.set_startup_options();
     let mut specs = match initial(args) {
@@ -951,9 +975,19 @@ pub fn run(args: &GuiArgs) -> i32 {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_global(startup);
             cx.set_global(settings);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new(
+                    if cfg!(target_os = "macos") {
+                        "cmd-,"
+                    } else {
+                        "ctrl-,"
+                    },
+                    Preferences,
+                    None,
+                ),
                 KeyBinding::new("f7", NextDiff, None),
                 KeyBinding::new("shift-f7", PreviousDiff, None),
                 KeyBinding::new("ctrl-shift-left", CopyLeft, None),
@@ -983,13 +1017,17 @@ pub fn run(args: &GuiArgs) -> i32 {
 fn set_native_menus(cx: &mut App) {
     use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus([
-        Menu::new("bcr").items([MenuItem::action("退出 bcr", Quit)]),
+        Menu::new("bcr").items([
+            MenuItem::action(tr("设置"), Preferences),
+            MenuItem::separator(),
+            MenuItem::action(tr("退出 bcr"), Quit),
+        ]),
         Menu::new(tr("会话")).items([
             MenuItem::action(tr("新建文本比较"), NewText),
-            MenuItem::action("新建文件夹比较", NewFolder),
+            MenuItem::action(tr("文件夹比较"), NewFolder),
             MenuItem::separator(),
-            MenuItem::action("打开工作空间…", OpenWorkspace),
-            MenuItem::action("保存工作空间…", SaveWorkspace),
+            MenuItem::action(tr("打开工作空间…"), OpenWorkspace),
+            MenuItem::action(tr("保存工作空间…"), SaveWorkspace),
             MenuItem::action(tr("保存会话"), SaveSession),
             MenuItem::separator(),
             MenuItem::action(tr("关闭标签页"), CloseTab),
@@ -1000,12 +1038,12 @@ fn set_native_menus(cx: &mut App) {
             MenuItem::action(tr("合并所有窗口"), MergeWindows),
         ]),
         Menu::new(tr("文件")).items([
-            MenuItem::action("保存当前文本", SaveFile),
-            MenuItem::action("文本另存为…", SaveAs),
-            MenuItem::action("重新比较", RefreshView),
+            MenuItem::action(tr("保存文件"), SaveFile),
+            MenuItem::action(tr("另存为…"), SaveAs),
+            MenuItem::action(tr("重新比较"), RefreshView),
             MenuItem::action(tr("导出报告…"), ExportReport),
         ]),
-        Menu::new("比较").items([
+        Menu::new(tr("比较")).items([
             MenuItem::action(tr("上一差异"), PreviousDiff),
             MenuItem::action(tr("下一差异"), NextDiff),
             MenuItem::separator(),

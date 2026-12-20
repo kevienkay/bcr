@@ -2,7 +2,8 @@ use super::*;
 use crate::i18n::Lang;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
+    checkbox::Checkbox,
+    WindowExt,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -86,121 +87,237 @@ impl Settings {
     }
 }
 
-impl Desktop {
-    pub(super) fn switch_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let mut settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
-        settings.theme = if cx.theme().is_dark() {
-            "light".into()
-        } else {
-            "dark".into()
-        };
-        settings.apply_theme(w, cx);
-        if let Err(e) = settings.save() {
-            error(e)
-        }
-        cx.set_global(settings);
-        cx.refresh_windows();
+/// Keep the CLI / environment language to restore an empty language preference.
+pub(super) struct StartupLanguage(pub Lang);
+impl Global for StartupLanguage {}
+
+fn section(label: &'static str) -> Div {
+    div()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(tr(label).trim_end_matches(':').trim_end())
+}
+
+fn option_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let accent = rgb(if cx.theme().is_dark() {
+        0x89bbff
+    } else {
+        0x1767bc
+    });
+    Button::new(id)
+        .small()
+        .ghost()
+        .flex_1()
+        .min_w_0()
+        .px_1()
+        .h(px(32.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .accessibility_label(label)
+        .aria_selected(selected)
+        .when(selected, |b| {
+            b.bg(accent.opacity(0.12))
+                .border_color(accent)
+                .text_color(accent)
+        })
+}
+
+// Miniature side-by-side panes show the palette without changing the global theme.
+fn preview(mode: &str) -> Div {
+    div()
+        .flex()
+        .w_full()
+        .h(px(42.))
+        .rounded_md()
+        .overflow_hidden()
+        .children([false, true].map(|right| {
+            let dark = mode == "dark" || mode == "system" && right;
+            let (bg, line, highlight) = match (dark, right) {
+                (false, false) => (0xf1f4f8, 0x99a6b6, 0xf6aaa6),
+                (false, true) => (0xf1f4f8, 0x99a6b6, 0x81c8aa),
+                (true, false) => (0x283342, 0x8999ad, 0xc37478),
+                (true, true) => (0x283342, 0x8999ad, 0x63ad91),
+            };
+            div()
+                .flex_1()
+                .bg(rgb(bg))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(4.))
+                .px_2()
+                .when(right, |d| {
+                    d.border_l_1().border_color(rgb(line).opacity(0.4))
+                })
+                .children(
+                    [(0.68, line), (0.92, highlight), (0.48, line)].map(|(width, c)| {
+                        div().rounded_sm().w(relative(width)).h(px(4.)).bg(rgb(c))
+                    }),
+                )
+        }))
+}
+
+impl Settings {
+    pub(super) fn follows_system(&self) -> bool {
+        self.theme_mode() == "system"
     }
 
-    pub(super) fn settings_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let root = cx.entity().downgrade();
-        let settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
-        Button::new("settings")
-            .label(tr("设置"))
-            .ghost()
-            .small()
-            .dropdown_menu(move |mut menu, _, _| {
-                for (theme, label) in [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")]
-                {
-                    let checked =
-                        settings.theme == theme || theme == "system" && settings.theme.is_empty();
-                    let root = root.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(if checked {
-                            format!("✓ {}", tr(label))
-                        } else {
-                            tr(label).into()
-                        })
-                        .on_click(move |_, w, cx| {
-                            let _ = root.update(cx, |p, cx| {
-                                p.change_settings(w, cx, |s| s.theme = theme.into())
-                            });
-                        }),
-                    );
-                }
-                menu = menu.separator();
-                for lang in Lang::ALL {
-                    let label = if crate::i18n::current() == lang {
-                        format!("✓ {}", lang.native_name())
-                    } else {
-                        lang.native_name().to_owned()
-                    };
-                    let root = root.clone();
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                        let _ = root.update(cx, |p, cx| {
-                            p.change_settings(w, cx, |s| s.lang = lang.code().into())
-                        });
-                    }));
-                }
-                for (i, on, label) in [
-                    (0, settings.ignore_whitespace, "忽略空白"),
-                    (1, settings.ignore_trailing, "忽略行尾空白"),
-                    (2, settings.ignore_case, "忽略大小写"),
-                    (3, settings.ignore_crlf, "忽略 CRLF 差异"),
-                ] {
-                    let root = root.clone();
-                    let label = format!(
-                        "{}{} · {}",
-                        if on { "✓ " } else { "" },
-                        tr(label),
-                        tr("新建会话")
-                    );
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                        let _ = root.update(cx, |p, cx| {
-                            p.change_settings(w, cx, |s| match i {
-                                0 => s.ignore_whitespace = !on,
-                                1 => s.ignore_trailing = !on,
-                                2 => s.ignore_case = !on,
-                                _ => s.ignore_crlf = !on,
+    fn theme_mode(&self) -> &'static str {
+        match self.theme.as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            _ => "system",
+        }
+    }
+
+    pub(super) fn open(w: &mut Window, cx: &mut App) {
+        if w.has_active_dialog(cx) {
+            return;
+        }
+        w.open_dialog(cx, |dialog, w, cx| {
+            let settings = cx.global::<Settings>();
+            let narrow = w.viewport_size().width < px(610.);
+            let languages = Lang::ALL.chunks(if narrow { 2 } else { 5 }).map(|row| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(row.iter().copied().map(|lang| {
+                        let selected = crate::i18n::current() == lang;
+                        option_button(lang.code(), lang.native_name(), selected, cx)
+                            .when(selected, |b| b.icon(icon("check").size(px(14.))))
+                            .label(lang.native_name())
+                            .on_click(move |_, w, cx| {
+                                Self::change(w, cx, |s| s.lang = lang.code().into())
                             })
-                        });
-                    }));
-                }
-                for (i, label) in ["导入设置…", "导出设置…", "恢复默认设置"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let root = root.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(label)).on_click(move |_, w, cx| {
-                        let _ = root.update(cx, |p, cx| p.settings_file(i, w, cx));
-                    }));
-                }
-                menu
-            })
+                    }))
+            });
+            let themes = [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")].map(
+                |(mode, label)| {
+                    let selected = settings.theme_mode() == mode;
+                    let label = tr(label);
+                    option_button(mode, label, selected, cx)
+                        .h(px(82.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(preview(mode))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(label)
+                                        .when(selected, |d| d.child(icon("check").size(px(14.)))),
+                                ),
+                        )
+                        .on_click(move |_, w, cx| Self::change(w, cx, |s| s.theme = mode.into()))
+                },
+            );
+            let rules = [
+                ("忽略空白", settings.ignore_whitespace),
+                ("忽略行尾空白", settings.ignore_trailing),
+                ("忽略大小写", settings.ignore_case),
+                ("忽略 CRLF 差异", settings.ignore_crlf),
+            ];
+            let body = div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .text_size(px(13.))
+                .gap_2()
+                .child(section("主题"))
+                .child(div().flex().gap_3().children(themes))
+                .child(section("语言").mt_2())
+                .children(languages)
+                .child(section("新会话的比较规则").mt_2())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .children(rules.into_iter().enumerate().map(|(i, (label, on))| {
+                            div()
+                                .w(relative(if narrow { 1. } else { 0.5 }))
+                                .py_1()
+                                .child(
+                                    Checkbox::new(("default-rule", i))
+                                        .small()
+                                        .checked(on)
+                                        .label(tr(label))
+                                        .on_change(move |&value, w, cx| {
+                                            Self::change(w, cx, |s| match i {
+                                                0 => s.ignore_whitespace = value,
+                                                1 => s.ignore_trailing = value,
+                                                2 => s.ignore_case = value,
+                                                _ => s.ignore_crlf = value,
+                                            })
+                                        }),
+                                )
+                        })),
+                );
+            dialog
+                .centered()
+                .width(px(648.))
+                .title(tr("偏好设置"))
+                .child(body)
+                .footer(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .children(["导入…", "导出…", "恢复默认…"].into_iter().enumerate().map(
+                            |(i, label)| {
+                                Button::new(("settings-file", i))
+                                    .ghost()
+                                    .small()
+                                    .label(tr(label))
+                                    .on_click(move |_, w, cx| Self::settings_file(i, w, cx))
+                            },
+                        ))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("done")
+                                .primary()
+                                .small()
+                                .px_4()
+                                .label(tr("关闭"))
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        ),
+                )
+        });
     }
 
-    fn change_settings(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-        edit: impl FnOnce(&mut Settings),
-    ) {
-        let mut settings = cx.try_global::<Settings>().cloned().unwrap_or_default();
+    fn change(w: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Settings)) {
+        let mut settings = cx.global::<Settings>().clone();
         edit(&mut settings);
-        if let Some(lang) = Lang::parse(&settings.lang) {
-            crate::i18n::set_lang(lang);
-        }
         if let Err(e) = settings.save() {
             error(e);
             return;
         }
-        settings.apply_theme(w, cx);
+        let lang = Lang::parse(&settings.lang).unwrap_or(cx.global::<StartupLanguage>().0);
+        if lang != crate::i18n::current() {
+            crate::i18n::set_lang(lang);
+            set_native_menus(cx);
+        }
+        if settings.theme_mode() != cx.global::<Settings>().theme_mode() {
+            settings.apply_theme(w, cx);
+        }
         cx.set_global(settings);
-        set_native_menus(cx);
         cx.refresh_windows();
     }
 
-    fn settings_file(&mut self, op: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn settings_file(op: usize, w: &mut Window, cx: &mut App) {
         let d = rfd::FileDialog::new().add_filter("TOML", &["toml"]);
         match op {
             0 => {
@@ -209,7 +326,7 @@ impl Desktop {
                         .map_err(anyhow::Error::from)
                         .and_then(|s| Ok(toml::from_str::<Settings>(&s)?));
                     match result {
-                        Ok(import) => self.change_settings(w, cx, |s| *s = import),
+                        Ok(import) => Self::change(w, cx, |s| *s = import),
                         Err(e) => error(e),
                     }
                 }
@@ -227,9 +344,29 @@ impl Desktop {
             }
             _ => {
                 if confirm(tr("恢复默认设置")) {
-                    self.change_settings(w, cx, |s| *s = Settings::default())
+                    Self::change(w, cx, |s| *s = Settings::default())
                 }
             }
         }
+    }
+}
+
+impl Desktop {
+    pub(super) fn switch_theme(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mode = if cx.theme().is_dark() {
+            "light"
+        } else {
+            "dark"
+        };
+        Settings::change(w, cx, |s| s.theme = mode.into());
+    }
+
+    pub(super) fn settings_button(&self) -> impl IntoElement {
+        Button::new("settings")
+            .icon(icon("settings"))
+            .label(tr("偏好设置"))
+            .ghost()
+            .small()
+            .on_click(|_, w, cx| Settings::open(w, cx))
     }
 }

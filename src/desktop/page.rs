@@ -1,7 +1,7 @@
 use super::*;
 use super::{
     engine::{Model, Source, Tag},
-    grid::{Data, Grid, Row},
+    grid::{Data, Grid},
     surface::{Alignment, Colors},
 };
 use crate::mergeview::Resolution;
@@ -80,7 +80,7 @@ pub(super) struct Page {
     status: String,
     observed_scroll: [f64; 2],
     observed_wrap: [usize; 2],
-    last_width: Pixels,
+    last_viewport: Size<Pixels>,
     sync_check_pending: bool,
     search: Entity<InputState>,
     replacement: Entity<InputState>,
@@ -227,7 +227,7 @@ impl Page {
             status: String::new(),
             observed_scroll: [0.; 2],
             observed_wrap: [0; 2],
-            last_width: px(0.),
+            last_viewport: Size::default(),
             sync_check_pending: false,
             search,
             replacement,
@@ -469,6 +469,7 @@ impl Page {
         let y = source.scroll_y_f64();
         let wraps = source.display_map().wrap_row_count();
         if (y - self.observed_scroll[side]).abs() > 0.1 {
+            cx.notify();
             self.observed_scroll[side] = y;
             let other = 1 - side;
             let peer_y = self.editors[other].read(cx).scroll_y_f64();
@@ -480,6 +481,7 @@ impl Page {
             self.observed_scroll[other] = self.editors[other].read(cx).scroll_y_f64();
         }
         if wraps != self.observed_wrap[side] {
+            cx.notify();
             self.observed_wrap[side] = wraps;
             self.editors[1 - side].update(cx, |s, cx| s.refresh_spacers(cx));
         }
@@ -516,6 +518,7 @@ impl Page {
                 for editor in &this.editors {
                     editor.update(cx, |s, cx| s.refresh_spacers(cx));
                 }
+                cx.notify();
             });
         });
     }
@@ -569,21 +572,37 @@ impl Page {
         if self.stale || self.filter == 2 {
             return;
         }
-        let n = self.model.as_ref().map_or(0, |m| m.changes.len());
+        let Some(model) = &self.model else { return };
+        let n = model.changes.len();
         if n == 0 {
             return;
         }
-        let next = match (self.current, forward) {
-            (None, true) => 0,
-            (None, false) => n - 1,
-            (Some(i), true) => (i + 1) % n,
-            (Some(i), false) => (i + n - 1) % n,
+        let next = if let Some(i) = self.current {
+            if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            }
+        } else {
+            // In context view, navigate from the selected unchanged row.
+            let insertion = self
+                .grid
+                .cursor
+                .and_then(|i| self.grid.visible.get(i))
+                .map_or(0, |&row| model.changes.partition_point(|b| b.row < row));
+            if forward {
+                insertion % n
+            } else {
+                (insertion + n - 1) % n
+            }
         };
         self.seek(next, cx)
     }
     fn transfer(&mut self, to: usize, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
-            self.grid_edit(operations::EditGrid::CopyRow(to), cx);
+            if self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty) {
+                self.grid_edit(operations::EditGrid::CopyRow(to), cx);
+            }
             return;
         }
         if self.spec.kind == Kind::Dir {
@@ -758,34 +777,55 @@ impl Page {
         }
         cx.notify()
     }
-    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+    fn set_filter(&mut self, filter: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.stale || self.loading {
+            return;
+        }
         if self.text() {
-            if self.filter == 0 {
-                self.grid = Grid::default();
-                cx.notify();
-                return;
-            }
-            if let Some(m) = &self.model {
-                let lines = m.text.each_ref().map(|t| t.lines().collect::<Vec<_>>());
-                self.grid.data.rows = m
-                    .pairs
-                    .iter()
-                    .map(|p| {
-                        let tag = p.left.map(|l| m.tags[0][l]).unwrap_or(Tag::Insert);
-                        let cells = [p.left, p.right]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(side, line)| {
-                                line.map(|i| format!("{:>5}    {}", i + 1, lines[side][i]))
-                                    .unwrap_or_default()
-                            })
-                            .collect();
-                        Row::new(cells, tag)
-                    })
-                    .collect();
+            self.find = false;
+        }
+        let current = self.current;
+        self.mark(None, cx);
+        self.filter = filter;
+        self.apply_filter(cx);
+        if self.text() && filter != 2 {
+            if let Some(index) = current {
+                self.seek(index, cx);
             }
         }
-        let q = if self.find && !self.text() {
+        self.focus.focus(w, cx)
+    }
+
+    fn mark_filtered_row(&mut self, cx: &mut Context<Self>) {
+        let block = self
+            .grid
+            .cursor
+            .and_then(|i| self.grid.visible.get(i))
+            .and_then(|&row| self.model.as_ref()?.block_at(row));
+        self.mark(block, cx);
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        if self.text() {
+            // Retain only aligned row indices. Fetch text from the editor for visible lines.
+            self.grid = Grid::default();
+            if let Some(m) = &self.model {
+                self.grid.visible = match self.filter {
+                    1 => m.changed_rows(0),
+                    2 => m
+                        .pairs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| (m.tags[0][p.left?] == Tag::Equal).then_some(i))
+                        .collect(),
+                    3 => m.changed_rows(3),
+                    _ => vec![],
+                };
+            }
+            cx.notify();
+            return;
+        }
+        let q = if self.find {
             self.search.read(cx).value()
         } else {
             SharedString::default()
@@ -826,6 +866,33 @@ impl Page {
         let Some(&index) = self.grid.visible.get(i) else {
             return;
         };
+        if self.text() {
+            if self.stale {
+                return;
+            }
+            let Some(pair) = self
+                .model
+                .as_ref()
+                .and_then(|m| m.pairs.get(index))
+                .copied()
+            else {
+                return;
+            };
+            let lines = [pair.left, pair.right];
+            let side = if lines[self.side].is_some() {
+                self.side
+            } else {
+                1 - self.side
+            };
+            let Some(row) = lines[side] else { return };
+            self.filter = 0;
+            self.apply_filter(cx);
+            self.editors[side].update(cx, |s, cx| {
+                s.set_cursor_position(Position::new(row as u32, 0), w, cx);
+                s.focus(w, cx);
+            });
+            return;
+        }
         let r = &self.grid.data.rows[index];
         if let Some((path, line)) = self.grid.data.hits.get(index) {
             cx.emit(Spec {
@@ -862,14 +929,16 @@ impl Page {
                 cx.emit(spec);
                 return;
             }
-            if let Some(moved_to) = &f.moved_to {
-                let r = Path::new(&self.spec.right)
-                    .join(moved_to)
-                    .to_string_lossy()
-                    .into_owned();
-                cx.emit(Spec::pair(l, r));
-            } else if f.left.is_some() && f.right.is_some() {
-                cx.emit(Spec::pair(l, r))
+            if f.moved_to.is_some() || f.left.is_some() && f.right.is_some() {
+                let r = f.moved_to.as_ref().map_or(r, |path| {
+                    Path::new(&self.spec.right)
+                        .join(path)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let mut spec = Spec::pair(l, r);
+                spec.opts = self.spec.opts.clone();
+                cx.emit(spec)
             } else {
                 cx.emit(Spec {
                     kind: Kind::Edit,
@@ -877,16 +946,6 @@ impl Page {
                     ..Default::default()
                 })
             }
-        } else if self.text() {
-            self.filter = 0;
-            self.apply_filter(cx);
-            let m = self.model.as_ref().unwrap();
-            let pair = m.pairs[index];
-            let side = usize::from(pair.left.is_none());
-            let row = pair.left.or(pair.right).unwrap();
-            self.editors[side].update(cx, |s, cx| {
-                s.set_cursor_position(Position::new(row as u32, 0), w, cx)
-            });
         }
     }
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -922,7 +981,10 @@ impl Page {
                 self.transfer(usize::from(k.key == "right"), w, cx)
             }
             "up" | "down" if grid && !self.find => {
-                self.grid.navigate(k.key == "down", false, m.shift)
+                self.grid.navigate(k.key == "down", false, m.shift);
+                if self.text() {
+                    self.mark_filtered_row(cx)
+                }
             }
             "enter" if grid && !self.find => {
                 if let Some(i) = self.grid.cursor {
@@ -932,16 +994,14 @@ impl Page {
             "a" if grid && cmd && !self.find => {
                 self.grid.selected = (0..self.grid.visible.len()).collect()
             }
-            "1" | "2" | "3"
-                if cmd && !self.stale && !matches!(self.spec.kind, Kind::Edit | Kind::Image) =>
+            "1" | "2" | "3" | "4" | "5"
+                if cmd && !matches!(self.spec.kind, Kind::Edit | Kind::Image) =>
             {
-                if self.text() {
-                    self.find = false
+                let filter = k.key.parse::<usize>().unwrap() - 1;
+                if filter > 2 && self.spec.kind != Kind::Dir && !(filter == 3 && self.text()) {
+                    return;
                 }
-                self.focus.focus(w, cx);
-                self.mark(None, cx);
-                self.filter = k.key.parse::<usize>().unwrap() - 1;
-                self.apply_filter(cx)
+                self.set_filter(filter, w, cx);
             }
             "r" if cmd => self.refresh(w, cx),
             _ => return,
@@ -965,7 +1025,7 @@ mod view;
 
 #[cfg(test)]
 mod grid_tests {
-    use super::{Kind, Page, Row, Spec, Tag};
+    use super::{grid::Row, Kind, Page, Spec, Tag};
     use gpui_kit::{base::Root, test::TestWindowExt};
     use gpui_kit::{px, size, AppContext, Modifiers, TestAppContext};
     #[gpui_kit::test]
