@@ -75,6 +75,7 @@ pub(super) struct Page {
     decorations: Vec<LineDecorationCollection>,
     _subscriptions: Vec<Subscription>,
     pending: Option<Task<()>>,
+    pending_copy: Option<Task<()>>,
     pub current: Option<usize>,
     side: usize,
     modified: [bool; 2],
@@ -82,7 +83,6 @@ pub(super) struct Page {
     picking: bool,
     stale: bool,
     wrap: bool,
-    after_copy: Option<(usize, usize)>,
     rules_open: bool,
     pattern_flags: [bool; 2],
     patterns: [Entity<InputState>; 2],
@@ -266,6 +266,7 @@ impl Page {
             decorations: vec![],
             _subscriptions: subs,
             pending: None,
+            pending_copy: None,
             current: None,
             side: 0,
             modified: [false; 2],
@@ -273,7 +274,6 @@ impl Page {
             picking: false,
             stale: false,
             wrap: settings.wrap_text,
-            after_copy: None,
             rules_open: false,
             patterns,
             pattern_flags: [true, false],
@@ -319,7 +319,7 @@ impl Page {
             return;
         }
         self.pending = None;
-        self.after_copy = None;
+        self.pending_copy = None;
         self.rules_open = false;
         self.generated_output.clear();
         self.saved_output = None;
@@ -389,17 +389,25 @@ impl Page {
         cx.notify()
     }
     fn changed(&mut self, side: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.modified[side] =
-            self.editors[side].read(cx).text() != self.sources[side].file.text.as_str();
+        let text = self.editors[side].read(cx).text();
+        self.modified[side] = text != self.sources[side].file.text.as_str();
         self.status.clear();
-        if self.spec.kind == Kind::Diff {
+        // A block copy installs the matching model in the same update as the edit.
+        if self.spec.kind == Kind::Diff
+            && (self.stale
+                || self
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| text != m.text[side].as_str()))
+        {
             self.anchors.clear();
             self.anchor_start = None;
-            self.recompare(self.after_copy.is_none(), w, cx)
+            self.recompare(true, w, cx)
         }
         cx.notify()
     }
     fn recompare(&mut self, debounce: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.pending_copy = None;
         if self.model.is_none() {
             return;
         }
@@ -421,7 +429,6 @@ impl Page {
         let opts = self.spec.opts.clone();
         let anchors = self.anchors.clone();
         let replacements = self.spec.replacements.clone();
-        let after_copy = self.after_copy.take();
         // Dropping the previous task cancels its continuation, including any pending install.
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
             if debounce {
@@ -442,26 +449,7 @@ impl Page {
                 })
                 .await;
             let _ = page.update_in(cx, |this, w, cx| match result {
-                Ok(m) => {
-                    let next = after_copy.and_then(|(source, end)| {
-                        // Use a stable source offset even when the number of blocks changes.
-                        let index = m.changes.partition_point(|b| b.bytes[source].start < end);
-                        if index < m.changes.len() {
-                            Some(index)
-                        } else if cx
-                            .try_global::<settings::Settings>()
-                            .is_some_and(|s| s.stop_at_end)
-                        {
-                            None
-                        } else {
-                            Some(0)
-                        }
-                    });
-                    this.install(m, false, w, cx);
-                    if let Some(i) = next {
-                        this.seek_after_layout(i, w, cx);
-                    }
-                }
+                Ok(m) => this.install(m, false, w, cx),
                 Err(e) => {
                     this.status = e.to_string();
                     cx.notify()
@@ -737,6 +725,7 @@ impl Page {
             || self.locked
             || self.spec.kind != Kind::Diff
             || self.stale
+            || self.pending_copy.is_some()
             || self.filter == 2
         {
             return;
@@ -745,20 +734,75 @@ impl Page {
             return;
         };
         let (range, value) = m.transfer(i, to);
-        let next = cx
-            .try_global::<settings::Settings>()
-            .filter(|s| s.advance_after_copy)
-            .map(|_| (1 - to, m.changes[i].bytes[1 - to].end));
-        self.filter = 0;
-        self.grid = Grid::default();
-        self.editors[to].update(cx, |s, cx| {
-            s.set_selected_range(range, cx);
-            s.replace(value, w, cx);
-            s.focus(w, cx)
+        let source = 1 - to;
+        let source_end = m.changes[i].bytes[source].end;
+        let previous = m.clone();
+        let mut text = m.text.clone();
+        let opts = self.spec.opts.clone();
+        let replacements = self.spec.replacements.clone();
+        let copied_range = range.clone();
+        // Prepare the new alignment before changing the editors so every frame
+        // has matching text, spacers, and highlights.
+        let job = cx.background_spawn(async move {
+            text[to].replace_range(copied_range, &value);
+            (
+                engine::compare_aligned(text, &opts, &[], &replacements),
+                value,
+            )
         });
-        self.side = to;
-        // replace emits Change after this update. Recompute exactly once in that handler.
-        self.after_copy = next;
+        self.pending_copy = Some(cx.spawn_in(w, async move |page, cx| {
+            let (result, value) = job.await;
+            let _ = page.update_in(cx, |this, w, cx| {
+                this.pending_copy = None;
+                // The editors can contain IME preedit text that hasn't emitted Change.
+                if this
+                    .editors
+                    .iter()
+                    .zip(&previous.text)
+                    .any(|(editor, text)| editor.read(cx).text() != text.as_str())
+                {
+                    return;
+                }
+                let model = match result {
+                    Ok(model) => model,
+                    Err(e) => {
+                        this.status = e.to_string();
+                        cx.notify();
+                        return;
+                    }
+                };
+                let next = cx.try_global::<settings::Settings>().and_then(|s| {
+                    if !s.advance_after_copy || model.changes.is_empty() {
+                        return None;
+                    }
+                    let index = model
+                        .changes
+                        .partition_point(|b| b.bytes[source].start < source_end);
+                    if index < model.changes.len() {
+                        Some(index)
+                    } else {
+                        (!s.stop_at_end).then_some(0)
+                    }
+                });
+                this.filter = 0;
+                this.grid = Grid::default();
+                this.anchors.clear();
+                this.anchor_start = None;
+                let focused = this.focus.contains_focused(w, cx);
+                this.editors[to].update(cx, |s, cx| {
+                    s.set_selected_range(range, cx);
+                    s.replace(value, w, cx);
+                    if focused {
+                        s.focus(w, cx);
+                    }
+                });
+                this.side = to;
+                this.install(model, false, w, cx);
+                if let Some(i) = next {
+                    this.seek_after_layout(i, w, cx);
+                }
+            });
+        }));
     }
     fn save(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {

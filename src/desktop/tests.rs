@@ -5,6 +5,7 @@ use super::{
 };
 use gpui_kit::{
     base::Root,
+    component::input::RopeExt,
     point, px, size,
     test::{TestInput, TestWindowExt},
     AppContext, ElementInputHandler, Entity, TestAppContext, WindowHandle,
@@ -416,6 +417,10 @@ fn unicode_crlf_copy_preserves_surrounding_bytes(cx: &mut TestAppContext) {
         assert_eq!(page.read(cx).editors[1].read(cx).value().as_ref(), right);
         w.click("next-diff", cx);
         w.click("to-right", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, _, cx| {
         assert_eq!(page.read(cx).editors[1].read(cx).value().as_ref(), left);
     })
     .unwrap();
@@ -891,19 +896,46 @@ fn context_keyboard_selection_clears_copy_target_on_equal_rows(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn gutter_copies_only_clicked_block_and_undo_restores_target(cx: &mut TestAppContext) {
-    let left = "first\ncommon\nlast\n";
-    let right = "old\ncommon\n";
+fn gutter_copy_keeps_panes_aligned_and_is_undoable(cx: &mut TestAppContext) {
+    let left = "first\ncommon\ninserted\nend\n";
+    let right = "old\ncommon\nend\n";
     let (handle, page) = open(
         cx,
         engine::compare([left.into(), right.into()], &Default::default()).unwrap(),
     );
     settle(cx, handle);
+    let bounds = cx
+        .update_window(handle.into(), |_, w, cx| {
+            let [left, right] = page.read(cx).editors.each_ref().map(|e| e.read(cx));
+            let bounds = [left.input_bounds(), right.input_bounds()];
+            w.click(("block-copy", 3usize), cx);
+            w.render_frame(cx);
+            let p = page.read(cx);
+            let [left, right] = p.editors.each_ref().map(|e| e.read(cx));
+            assert_eq!([left.input_bounds(), right.input_bounds()], bounds);
+            assert_eq!(right.text(), p.model.as_ref().unwrap().text[1].as_str());
+            assert_eq!(
+                left.display_map().buffer_line_to_display_row(3),
+                right
+                    .display_map()
+                    .buffer_line_to_display_row(right.text().lines_len() - 2),
+            );
+            bounds
+        })
+        .unwrap();
+    settle(cx, handle);
     cx.update_window(handle.into(), |_, w, cx| {
-        w.click(("block-copy", 3usize), cx);
-        let editor = page.read(cx).editors[1].clone();
-        assert_eq!(editor.read(cx).value().as_ref(), "old\ncommon\nlast\n");
-        w.render_frame(cx);
+        let p = page.read(cx);
+        assert_eq!(
+            p.editors.each_ref().map(|e| e.read(cx).input_bounds()),
+            bounds
+        );
+        assert_eq!(p.model.as_ref().unwrap().changes.len(), 1);
+        let editor = p.editors[1].clone();
+        assert_eq!(
+            editor.read(cx).value().as_ref(),
+            "old\ncommon\ninserted\nend\n"
+        );
         w.press(
             if cfg!(target_os = "macos") {
                 "cmd-z"
