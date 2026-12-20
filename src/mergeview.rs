@@ -63,6 +63,7 @@ pub struct BlockInfo {
     pub left: Vec<String>,
     pub right: Vec<String>,
     pub resolution: Resolution,
+    pub forced_conflict: bool,
     /// P45-1：行级采用覆盖（Conflict 块逐行；None = 跟随块 resolution）
     pub line_res: Vec<Option<Resolution>>,
 }
@@ -89,11 +90,16 @@ pub fn build_merge_view(base: &str, left: &str, right: &str) -> MergeView {
     let base_lines: Vec<&str> = base.lines().collect();
     let left_lines: Vec<&str> = left.lines().collect();
     let right_lines: Vec<&str> = right.lines().collect();
-    let blocks = compute_blocks(&base_lines, &left_lines, &right_lines, Algorithm::Patience);
-
     let mut view = MergeView::default();
+    append_merge(&mut view, [&base_lines, &left_lines, &right_lines], 0);
+    view
+}
+
+fn append_merge(view: &mut MergeView, lines: [&[&str]; 3], base_offset: usize) {
+    let [base_lines, left_lines, right_lines] = lines;
+    let blocks = compute_blocks(base_lines, left_lines, right_lines, Algorithm::Patience);
     for blk in &blocks {
-        let kind = classify(blk, &base_lines);
+        let kind = classify(blk, base_lines);
         let info = BlockInfo {
             kind,
             base: base_lines[blk.base.clone()]
@@ -103,6 +109,7 @@ pub fn build_merge_view(base: &str, left: &str, right: &str) -> MergeView {
             left: blk.left.iter().map(|s| s.to_string()).collect(),
             right: blk.right.iter().map(|s| s.to_string()).collect(),
             resolution: Resolution::Auto,
+            forced_conflict: false,
             line_res: Vec::new(),
         };
         if kind == BlockKind::Conflict {
@@ -116,8 +123,35 @@ pub fn build_merge_view(base: &str, left: &str, right: &str) -> MergeView {
             view.diff_rows.push(view.rows.len());
             view.diff_block_indices.push(view.blocks.len());
         }
-        expand_block(blk, &base_lines, kind, &mut view);
+        let first = view.rows.len();
+        expand_block(blk, base_lines, kind, view);
+        for row in &mut view.rows[first..] {
+            if let Some(n) = row.base_no.as_mut() {
+                *n += base_offset;
+            }
+        }
         view.blocks.push(info);
+    }
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub fn aligned_merge(lines: [&[&str]; 3], anchor: Option<[usize; 3]>) -> MergeView {
+    let mut view = MergeView::default();
+    let len = lines.map(<[&str]>::len);
+    if let Some(at) = anchor.filter(|p| (0..3).all(|i| p[i] < len[i])) {
+        append_merge(&mut view, [0, 1, 2].map(|i| &lines[i][..at[i]]), 0);
+        append_merge(
+            &mut view,
+            [0, 1, 2].map(|i| &lines[i][at[i]..at[i] + 1]),
+            at[0],
+        );
+        append_merge(
+            &mut view,
+            [0, 1, 2].map(|i| &lines[i][at[i] + 1..]),
+            at[0] + 1,
+        );
+    } else {
+        append_merge(&mut view, lines, 0);
     }
     view
 }
@@ -244,11 +278,30 @@ pub fn render_merged(view: &MergeView, label_l: &str, label_r: &str) -> (Vec<Str
     let mut out = Vec::new();
     let mut unresolved = 0usize;
     for blk in &view.blocks {
+        let default = match if blk.forced_conflict {
+            BlockKind::Conflict
+        } else {
+            blk.kind
+        } {
+            BlockKind::Context => Resolution::Base,
+            BlockKind::LeftOnly | BlockKind::Same => Resolution::Left,
+            BlockKind::RightOnly => Resolution::Right,
+            BlockKind::Conflict => Resolution::Auto,
+        };
         match blk.kind {
-            BlockKind::Conflict => {
+            kind if kind == BlockKind::Conflict
+                || blk.forced_conflict
+                || blk.resolution != Resolution::Auto
+                || !blk.line_res.is_empty() =>
+            {
+                let selected = if blk.resolution == Resolution::Auto {
+                    default
+                } else {
+                    blk.resolution
+                };
                 // P45-1：行级采用覆盖（逐行）；未设置行跟随块 resolution
                 if blk.line_res.is_empty() {
-                    match blk.resolution {
+                    match selected {
                         Resolution::Left => out.extend(blk.left.iter().cloned()),
                         Resolution::Right => out.extend(blk.right.iter().cloned()),
                         Resolution::Base => out.extend(blk.base.iter().cloned()),
@@ -277,7 +330,7 @@ pub fn render_merged(view: &MergeView, label_l: &str, label_r: &str) -> (Vec<Str
                             .copied()
                             .flatten()
                             .filter(|r| *r != Resolution::Auto)
-                            .unwrap_or(blk.resolution)
+                            .unwrap_or(selected)
                     };
                     let mut i = 0;
                     let mut has_unresolved = false;
@@ -320,6 +373,7 @@ pub fn render_merged(view: &MergeView, label_l: &str, label_r: &str) -> (Vec<Str
             BlockKind::LeftOnly | BlockKind::Same => out.extend(blk.left.iter().cloned()),
             BlockKind::RightOnly => out.extend(blk.right.iter().cloned()),
             BlockKind::Context => out.extend(blk.base.iter().cloned()),
+            BlockKind::Conflict => unreachable!(),
         }
     }
     (out, unresolved)

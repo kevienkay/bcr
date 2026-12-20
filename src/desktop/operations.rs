@@ -86,7 +86,8 @@ impl Page {
             self.grid
                 .selected
                 .iter()
-                .map(|&i| self.grid.visible[i])
+                .filter_map(|&i| self.grid.visible.get(i).copied())
+                .filter(|&i| i < preview.len())
                 .collect()
         };
         let rows = rows
@@ -263,6 +264,10 @@ impl Page {
 pub(super) enum EditGrid {
     SetCell,
     InsertRow,
+    InsertBlankRow(bool),
+    InsertNamedColumn(bool),
+    DeleteColumn,
+    CopyCell(usize),
     DeleteRow,
     InsertColumn,
     SortRows,
@@ -284,8 +289,11 @@ impl Page {
         cx.notify();
     }
 
-    fn apply_grid_edit(&mut self, op: EditGrid, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn apply_grid_edit(&mut self, op: EditGrid, cx: &mut Context<Self>) -> Result<()> {
+        use super::edit_commands::{ByteChange, Change};
         use EditGrid::*;
+        ensure!(!self.busy && !self.loading, "请等待当前操作完成");
+        let mut record = None;
         let value = self.option.read(cx).value();
         let row = self
             .grid
@@ -325,9 +333,19 @@ impl Page {
                         CopyRow(to) => (to, hex.line(1 - to, row).to_vec()),
                         _ => (side, formats::parse_hex(value.as_ref())?),
                     };
+                    let old = hex.line(target, row).to_vec();
                     hex.replace_line(target, row, &bytes)?;
-                    self.modified[target] =
-                        hex.saved[target] != Some(blake3::hash(&hex.bytes[target]));
+                    if old != bytes {
+                        record = Some(Change::Bytes(
+                            target,
+                            vec![ByteChange {
+                                offset: row * 16,
+                                old,
+                                new_len: bytes.len(),
+                            }],
+                        ));
+                    }
+                    self.modified[target] = hex.is_modified(target);
                 }
                 Clipboard => {
                     let Some(row) = row else {
@@ -353,6 +371,25 @@ impl Page {
                 let n = text.trim().parse::<usize>()?;
                 n.checked_sub(1)
                     .ok_or_else(|| anyhow::anyhow!("列号从 1 开始"))
+            };
+            let edit_side = match op {
+                CopyCell(to) | CopyRow(to) => Some(to),
+                SetCell | InsertRow | InsertBlankRow(_) | DeleteRow | InsertColumn
+                | InsertNamedColumn(_) | DeleteColumn | SortRows => Some(side),
+                _ => None,
+            };
+            if let Some(target) = edit_side {
+                ensure!(
+                    self.spec.member.iter().all(String::is_empty),
+                    "归档或远程条目使用只读视图"
+                );
+                record = Some(Change::Table(target, table.tables[target].clone()));
+            }
+            let selected_column = || {
+                self.selected_cell
+                    .filter(|&(r, s, _)| r == row && s == side)
+                    .map(|(_, _, col)| col)
+                    .ok_or_else(|| anyhow::anyhow!("请选择单元格"))
             };
             let mut changed = None;
             match op {
@@ -403,6 +440,73 @@ impl Page {
                         dest.push(values);
                     }
                     changed = Some(to);
+                }
+                CopyCell(to) => {
+                    let col = selected_column()?;
+                    let text = table
+                        .cells(1 - to, row)
+                        .and_then(|r| r.get(col))
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("源侧没有该单元格"))?;
+                    let t = &mut table.tables[to];
+                    ensure!(col < t.headers.len(), "目标侧没有该列");
+                    let dest = if row == 0 {
+                        &mut t.headers
+                    } else {
+                        &mut t.rows[indices[to].ok_or_else(|| anyhow::anyhow!("目标侧没有该行"))?]
+                    };
+                    if col >= dest.len() {
+                        dest.resize(col + 1, String::new());
+                    }
+                    dest[col] = text;
+                    changed = Some(to);
+                }
+                InsertBlankRow(after) => {
+                    let t = &mut table.tables[side];
+                    let index = indices[side]
+                        .map_or(if row == 0 { 0 } else { t.rows.len() }, |i| {
+                            i + usize::from(after)
+                        });
+                    t.rows.insert(index, vec![String::new(); t.headers.len()]);
+                    changed = Some(side);
+                }
+                InsertNamedColumn(after) => {
+                    let col = selected_column()? + usize::from(after);
+                    let t = &mut table.tables[side];
+                    ensure!(
+                        col <= t.headers.len() && !value.trim().is_empty(),
+                        "请填写有效的列名"
+                    );
+                    t.headers.insert(col, value.trim().into());
+                    for row in &mut t.rows {
+                        if row.len() < col {
+                            row.resize(col, String::new());
+                        }
+                        row.insert(col, String::new());
+                    }
+                    changed = Some(side);
+                }
+                DeleteColumn => {
+                    let col = selected_column()?;
+                    let t = &mut table.tables[side];
+                    ensure!(
+                        col < t.headers.len() && t.headers.len() > 1,
+                        "表格必须保留至少一列"
+                    );
+                    if let Some(key) = self.spec.csv_key.as_ref() {
+                        ensure!(
+                            t.headers.get(col) != Some(key)
+                                && !key.parse::<usize>().is_ok_and(|i| i >= col),
+                            "删除该列前请清除主键对齐"
+                        );
+                    }
+                    t.headers.remove(col);
+                    for row in &mut t.rows {
+                        if col < row.len() {
+                            row.remove(col);
+                        }
+                    }
+                    changed = Some(side);
                 }
                 SetCell => {
                     let (col, text) = if let Some((_, _, col)) = self
@@ -488,17 +592,39 @@ impl Page {
                 }
                 _ => unreachable!(),
             }
+            if let Some(Change::Table(side, old)) = &record {
+                if old == &table.tables[*side] {
+                    record = None;
+                }
+            }
             if let Some(side) = changed {
-                self.modified[side] = true
+                if matches!(
+                    op,
+                    InsertRow | InsertBlankRow(_) | DeleteRow | SortRows | CsvKey
+                ) {
+                    table.anchors.clear();
+                }
+                self.modified[side] = table.is_modified(side);
+            }
+            if matches!(op, CsvKey) {
+                table.anchors.clear();
             }
             (self.grid.data.rows, self.grid.data.summary) =
                 table.rows(self.spec.csv_key.as_deref());
             self.grid.data.table_columns = table.visible_columns();
         }
+        if let Some(change) = record {
+            self.edit_history.record(change);
+        }
+        let selected_cell = self.selected_cell;
         self.apply_filter(cx);
         self.cell = None;
+        self.selected_cell = None;
         if let Some(i) = row.and_then(|row| self.grid.visible.iter().position(|&i| i == row)) {
             self.grid.select(i, false, false);
+            if matches!(op, SetCell | CopyCell(_) | HexReplace) {
+                self.selected_cell = selected_cell;
+            }
         }
         self.status.clear();
         Ok(())
@@ -549,6 +675,9 @@ impl Page {
                     self.spec.right = path
                 }
                 self.modified[side] = false;
+                if let Some(table) = self.grid.data.table.as_mut() {
+                    table.mark_saved(side);
+                }
                 self.status = format!("已保存 {}", target.display());
             }
             Err(e) => error(e),
@@ -599,7 +728,7 @@ impl Page {
 
 impl Page {
     pub(super) fn restore_merge(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.grid.restore_merge(redo) {
+        if !self.manual_output(cx) && self.grid.restore_merge(redo) {
             self.modified[0] = self.grid.merge_dirty();
             self.update_merge_preview(w, cx);
             self.status.clear();
@@ -607,37 +736,107 @@ impl Page {
         }
     }
 
-    pub(super) fn update_merge_preview(&self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn manual_output(&self, cx: &App) -> bool {
+        self.spec.kind == Kind::Merge
+            && self.grid.data.merge.is_some()
+            && self.output.read(cx).text() != self.generated_output.as_str()
+    }
+
+    pub(super) fn recheck_output(&mut self, cx: &App) {
+        self.modified[0] = self.saved_output.as_ref().map_or_else(
+            || self.grid.merge_dirty() || self.manual_output(cx),
+            |saved| self.output.read(cx).text() != saved.as_str(),
+        );
+    }
+
+    pub(super) fn update_merge_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some((text, _)) = self.grid.data.merge_text(&self.spec) {
-            self.output.update(cx, |s, cx| s.set_value(text, w, cx))
+            self.generated_output = text.clone();
+            self.output.update(cx, |s, cx| s.set_value(text, w, cx));
+            self.recheck_output(cx);
         }
     }
 
-    pub(super) fn save_merge(&mut self, cx: &mut Context<Self>) {
-        let Some((text, unresolved)) = self.grid.data.merge_text(&self.spec) else {
-            return;
-        };
-        if unresolved > 0 && !confirm(&format!("还有 {unresolved} 处冲突。保存带冲突标记的结果？"))
-        {
+    pub(super) fn save_merge(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.picking || self.busy || self.loading || self.grid.data.merge.is_none() {
             return;
         }
-        let name = Path::new(&self.spec.out)
+        let text = self.output.read(cx).value();
+        let has_markers = text.lines().any(|line| line.starts_with("<<<<<<< "))
+            && text.lines().any(|line| line.starts_with(">>>>>>> "));
+        let path = Path::new(&self.spec.out);
+        let directory = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let name = path
             .file_name()
             .and_then(|v| v.to_str())
-            .unwrap_or("merged.txt");
-        let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() else {
-            return;
-        };
-        match std::fs::write(&path, text) {
-            Ok(()) => {
-                self.spec.out = path.to_string_lossy().into_owned();
-                self.grid.mark_merge_saved();
-                self.modified = [false; 2];
-                self.status = "合并结果已保存".into()
+            .unwrap_or("merged.txt")
+            .to_owned();
+        self.picking = true;
+        cx.spawn_in(w, async move |page, cx| {
+            let result = async {
+                if has_markers {
+                    let answer = cx.update(|w, cx| {
+                        w.prompt(
+                            PromptLevel::Warning,
+                            tr("合并结果含有冲突标记"),
+                            None,
+                            &[tr("取消"), tr("保存")],
+                            cx,
+                        )
+                    })?;
+                    if answer.await.ok() != Some(1) {
+                        return anyhow::Ok(None);
+                    }
+                }
+                let answer = cx.update(|_, cx| cx.prompt_for_new_path(&directory, Some(&name)))?;
+                answer.await?
             }
-            Err(e) => error(e),
-        }
-        cx.notify();
+            .await;
+            let _ = page.update_in(cx, |p, w, cx| {
+                p.picking = false;
+                let target = match result {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return,
+                    Err(e) => {
+                        p.status = e.to_string();
+                        cx.notify();
+                        return;
+                    }
+                };
+                if p.spec.kind != Kind::Merge
+                    || p.grid.data.merge.is_none()
+                    || p.output.read(cx).text() != text.as_ref()
+                {
+                    p.status = tr("合并结果已变化，请重新保存").into();
+                    cx.notify();
+                    return;
+                }
+                match std::fs::write(&target, text.as_bytes()) {
+                    Ok(()) => {
+                        p.spec.out = target.to_string_lossy().into_owned();
+                        p.grid.mark_merge_saved();
+                        p.saved_output = Some(text.to_string());
+                        p.recheck_output(cx);
+                        p.status = tr("合并结果已保存").into();
+                    }
+                    Err(e) => {
+                        drop(w.prompt(
+                            PromptLevel::Critical,
+                            &e.to_string(),
+                            None,
+                            &[tr("关闭")],
+                            cx,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn waveform(&self, border: Hsla) -> Div {
@@ -911,7 +1110,7 @@ impl Page {
         cx.notify()
     }
 
-    fn replace_document(
+    pub(super) fn replace_document(
         &mut self,
         editor: &Entity<EditorState>,
         updated: String,

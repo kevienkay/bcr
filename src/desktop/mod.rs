@@ -1,4 +1,5 @@
 //! GPUI desktop entry point. A tab owns its editors and its background work.
+mod edit_menu;
 mod engine;
 mod formats;
 mod grid;
@@ -6,6 +7,7 @@ mod locale;
 mod page;
 mod settings;
 mod surface;
+mod tabs;
 mod windows;
 use locale::tr;
 #[cfg(test)]
@@ -42,7 +44,25 @@ enum Kind {
     Media,
     Hex,
 }
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = bcr, no_json)]
+struct NewSession(Kind);
+
 impl Kind {
+    const ALL: [Self; 12] = [
+        Self::Dir,
+        Self::Sync,
+        Self::Diff,
+        Self::Merge,
+        Self::FolderMerge,
+        Self::Csv,
+        Self::Image,
+        Self::Hex,
+        Self::Media,
+        Self::Edit,
+        Self::Patch,
+        Self::FindFiles,
+    ];
     fn info(self) -> (&'static str, &'static str, u32) {
         let (label, icon, color) = match self {
             Self::Diff => ("文本比较", "file-diff", 0x2479dd),
@@ -70,6 +90,7 @@ struct Spec {
     base: String,
     out: String,
     opts: ViewOptions,
+    replacements: Vec<[String; 2]>,
     includes: Vec<String>,
     excludes: Vec<String>,
     member: [String; 2],
@@ -77,6 +98,8 @@ struct Spec {
     initial_text: Option<[String; 2]>,
     sync_mode: SyncMode,
     compare_content: Option<bool>,
+    #[serde(skip)]
+    uncached: bool,
     detect_moves: Option<bool>,
     csv_key: Option<String>,
     needle: String,
@@ -223,9 +246,12 @@ fn ext(p: &str) -> String {
 struct Workspace {
     tabs: Vec<Spec>,
 }
+fn load_workspace(path: &str) -> anyhow::Result<Vec<Spec>> {
+    Ok(toml::from_str::<Workspace>(&std::fs::read_to_string(path)?)?.tabs)
+}
 fn initial(args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
     if let Some(path) = &args.workspace {
-        return Ok(toml::from_str::<Workspace>(&std::fs::read_to_string(path)?)?.tabs);
+        return load_workspace(path);
     }
     let mut s = Spec::default();
     if let Some(m) = args.merge.as_ref().or(args.merge_dir.as_ref()) {
@@ -306,6 +332,7 @@ fn pick(dir: bool, name: &str, cx: &mut App) -> Task<Option<String>> {
 
 struct Desktop {
     tabs: Vec<Entity<Page>>,
+    tab_scroll: ScrollHandle,
     active: Option<usize>,
     focus: FocusHandle,
     sessions: Vec<(String, Spec)>,
@@ -323,6 +350,7 @@ impl Desktop {
         });
         let mut this = Self {
             tabs: vec![],
+            tab_scroll: ScrollHandle::new(),
             active: None,
             focus,
             sessions,
@@ -343,6 +371,8 @@ impl Desktop {
                     cx.refresh_windows();
                 }
             })
+            .detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |w, cx| {
@@ -452,17 +482,35 @@ impl Desktop {
     fn open(&mut self, s: Spec, w: &mut Window, cx: &mut Context<Self>) {
         let tab = cx.new(|cx| Page::new(s, w, cx));
         cx.subscribe_in(&tab, w, |this, _, s: &Spec, w, cx| {
-            this.open(s.clone(), w, cx)
+            if cx
+                .try_global::<settings::Settings>()
+                .is_some_and(|p| p.child_window)
+            {
+                windows::open_desktop(vec![s.clone()], cx).detach_and_log_err(cx);
+            } else {
+                this.open(s.clone(), w, cx)
+            }
         })
         .detach();
         cx.observe(&tab, |_, _, cx| cx.notify()).detach();
-        self.active = Some(self.tabs.len());
-        self.tabs.push(tab);
+        let index = self
+            .active
+            .filter(|_| {
+                cx.try_global::<settings::Settings>()
+                    .is_some_and(|s| s.adjacent_tabs)
+            })
+            .map_or(self.tabs.len(), |i| i + 1);
+        self.tabs.insert(index, tab);
+        self.active = Some(index);
+        self.tab_scroll.scroll_to_item(index);
+        self.session_edit = false;
         cx.notify();
     }
     fn select(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
         self.active = index;
+        self.session_edit = false;
         if let Some(i) = index {
+            self.tab_scroll.scroll_to_item(i);
             self.tabs[i].read(cx).focus.clone().focus(w, cx)
         } else {
             self.focus.focus(w, cx)
@@ -478,6 +526,15 @@ impl Desktop {
             return;
         }
         self.tabs.remove(i);
+        if self.tabs.is_empty()
+            && cx
+                .try_global::<settings::Settings>()
+                .is_some_and(|s| s.close_last)
+        {
+            settings::Settings::persist_dimensions(w, cx);
+            w.remove_window();
+            return;
+        }
         let next = self.active.and_then(|a| {
             if a > i {
                 Some(a - 1)
@@ -587,8 +644,11 @@ impl Desktop {
         self.open_pair(l, paths.next().unwrap_or_default(), w, cx)
     }
     fn workspace(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let dialog = rfd::FileDialog::new().add_filter("工作空间", &["toml"]);
-        if save {
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        let job = if save {
             let tabs = self
                 .tabs
                 .iter()
@@ -596,29 +656,44 @@ impl Desktop {
                 .filter(|s| s.initial_text.is_none())
                 .cloned()
                 .collect();
-            if let Some(path) = dialog.set_file_name("bcr-workspace.toml").save_file() {
-                match toml::to_string_pretty(&Workspace { tabs }) {
-                    Ok(s) => {
-                        if let Err(e) = std::fs::write(path, s) {
-                            error(e)
+            let prompt = cx.prompt_for_new_path(
+                &std::env::current_dir().unwrap_or_default(),
+                Some("bcr-workspace.toml"),
+            );
+            cx.spawn(async move |_, _| {
+                if let Some(path) = prompt.await?? {
+                    std::fs::write(path, toml::to_string_pretty(&Workspace { tabs })?)?;
+                }
+                anyhow::Ok(vec![])
+            })
+        } else {
+            let prompt = pick(false, tr("打开工作空间…"), cx);
+            cx.spawn(async move |_, _| match prompt.await {
+                Some(path) => load_workspace(&path),
+                None => Ok(vec![]),
+            })
+        };
+        cx.spawn_in(w, async move |owner, cx| {
+            let result = job.await;
+            let _ = owner.update_in(cx, |p, w, cx| {
+                p.choosing = false;
+                match result {
+                    Ok(tabs) => {
+                        for spec in tabs {
+                            p.open(spec, w, cx)
                         }
                     }
-                    Err(e) => error(e),
+                    Err(e) => drop(w.prompt(
+                        PromptLevel::Critical,
+                        &e.to_string(),
+                        None,
+                        &[tr("关闭")],
+                        cx,
+                    )),
                 }
-            }
-        } else if let Some(path) = dialog.pick_file() {
-            match initial(&GuiArgs {
-                workspace: Some(path.to_string_lossy().into_owned()),
-                ..Default::default()
-            }) {
-                Ok(specs) => {
-                    for s in specs {
-                        self.open(s, w, cx)
-                    }
-                }
-                Err(e) => error(e),
-            }
-        }
+            });
+        })
+        .detach();
     }
     fn home(&self, w: &Window, cx: &Context<Self>) -> Div {
         let width = w.viewport_size().width;
@@ -675,7 +750,15 @@ impl Desktop {
                                     .child(icon(s.kind.info().1))
                                     .child(div().truncate().child(name.clone()))
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.open(s.clone(), w, cx)
+                                        if cx
+                                            .try_global::<settings::Settings>()
+                                            .is_some_and(|p| p.child_window)
+                                        {
+                                            windows::open_desktop(vec![s.clone()], cx)
+                                                .detach_and_log_err(cx);
+                                        } else {
+                                            this.open(s.clone(), w, cx)
+                                        }
                                     }))
                                     .context_menu(move |mut menu, _, _| {
                                         for (i, label) in
@@ -748,46 +831,27 @@ impl Desktop {
                             .max_w(px(660.))
                             .flex_shrink_0()
                             .justify_center()
-                            .children(
-                                [
-                                    Kind::Dir,
-                                    Kind::Sync,
-                                    Kind::Diff,
-                                    Kind::Merge,
-                                    Kind::FolderMerge,
-                                    Kind::Csv,
-                                    Kind::Image,
-                                    Kind::Hex,
-                                    Kind::Media,
-                                    Kind::Edit,
-                                    Kind::Patch,
-                                    Kind::FindFiles,
-                                ]
-                                .into_iter()
-                                .map(|k| {
-                                    let (title, name, color) = k.info();
-                                    div()
-                                        .id(title)
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .w(relative(1. / columns as f32))
-                                        .px_2()
-                                        .h(px(100.))
-                                        .rounded_lg()
-                                        .gap_3()
-                                        .cursor_pointer()
-                                        .hover(|d| d.bg(t.secondary))
-                                        .child(icon(name).size(px(29.)).text_color(rgb(color)))
-                                        .child(div().text_center().h(px(40.)).child(title))
-                                        .on_click(
-                                            cx.listener(move |this, _, w, cx| {
-                                                this.choose(k, w, cx)
-                                            }),
-                                        )
-                                }),
-                            ),
+                            .children(Kind::ALL.into_iter().map(|k| {
+                                let (title, name, color) = k.info();
+                                div()
+                                    .id(title)
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(relative(1. / columns as f32))
+                                    .px_2()
+                                    .h(px(100.))
+                                    .rounded_lg()
+                                    .gap_3()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(t.secondary))
+                                    .child(icon(name).size(px(29.)).text_color(rgb(color)))
+                                    .child(div().text_center().h(px(40.)).child(title))
+                                    .on_click(
+                                        cx.listener(move |this, _, w, cx| this.choose(k, w, cx)),
+                                    )
+                            })),
                     )
                     .child(
                         div()
@@ -801,6 +865,17 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.active.map(|i| self.tabs[i].clone());
+        if cfg!(target_os = "macos") && w.is_window_active() {
+            let page = page.as_ref().map(|p| p.read(cx));
+            let entries = edit_menu::items(page.map(|p| p.spec.kind), |cmd| {
+                if self.session_edit && self.session_name.read(cx).focus_handle(cx).is_focused(w) {
+                    return edit_menu::input_action(cmd).is_some();
+                }
+                page.is_some_and(|p| p.edit_enabled(cmd, w, cx))
+            });
+            edit_menu::sync_native(entries, cx);
+        }
         let t = cx.theme();
         div()
             .id("desktop")
@@ -813,23 +888,51 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .on_drop(cx.listener(Self::dropped))
             .on_action(cx.listener(|_, _: &Preferences, w, cx| settings::Settings::open(w, cx)))
-            .on_action(cx.listener(|p, _: &SaveSession, w, cx| p.show_session_editor(w, cx)))
+            .when(self.active.is_some(), |d| {
+                d.on_action(cx.listener(|p, _: &SaveSession, w, cx| p.show_session_editor(w, cx)))
+                    .on_action(cx.listener(|p, _: &CloseTab, w, cx| {
+                        if let Some(i) = p.active {
+                            p.close(i, w, cx)
+                        }
+                    }))
+            })
+            .when(
+                self.active.is_some_and(|i| !self.tabs[i].read(cx).dirty()),
+                |d| d.on_action(cx.listener(|p, _: &MoveTab, w, cx| p.move_tab(w, cx))),
+            )
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
                 windows::open_desktop(vec![], cx).detach_and_log_err(cx)
             }))
-            .on_action(cx.listener(|p, _: &MoveTab, w, cx| p.move_tab(w, cx)))
             .on_action(cx.listener(|p, _: &MergeWindows, w, cx| p.merge_windows(w, cx)))
-            .on_action(cx.listener(|this, _: &NewText, w, cx| this.choose(Kind::Diff, w, cx)))
-            .on_action(cx.listener(|this, _: &NewFolder, w, cx| this.choose(Kind::Dir, w, cx)))
+            .on_action(cx.listener(|p, action: &NewSession, w, cx| p.choose(action.0, w, cx)))
+            .on_action(cx.listener(|p, _: &NewTab, w, cx| p.select(None, w, cx)))
+            .on_action(cx.listener(|p, _: &OpenFiles, w, cx| p.open_files(w, cx)))
+            .when(!self.tabs.is_empty(), |d| {
+                d.on_action(cx.listener(|p, _: &PreviousTab, w, cx| p.cycle_tab(false, w, cx)))
+                    .on_action(cx.listener(|p, _: &NextTab, w, cx| p.cycle_tab(true, w, cx)))
+            })
+            .when(self.active.is_some() && self.tabs.len() > 1, |d| {
+                d.on_action(cx.listener(|p, _: &CloseOtherTabs, w, cx| {
+                    if let Some(i) = p.active {
+                        p.close_others(i, w, cx)
+                    }
+                }))
+            })
             .on_action(cx.listener(|this, _: &OpenWorkspace, w, cx| this.workspace(false, w, cx)))
             .on_action(cx.listener(|this, _: &SaveWorkspace, w, cx| this.workspace(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if let Some(i) = this.active {
-                    this.close(i, w, cx)
-                }
-            }))
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 let k = &e.keystroke;
+                if this.session_edit && matches!(k.key.as_str(), "enter" | "escape") {
+                    if k.key == "enter" {
+                        let name = this.session_name.read(cx).value();
+                        this.save_session(&name, cx);
+                    } else {
+                        this.select(this.active, w, cx);
+                    }
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if !(k.modifiers.platform || k.modifiers.control) {
                     return;
                 }
@@ -837,18 +940,29 @@ impl Render for Desktop {
                     "s" if k.modifiers.alt => this.show_session_editor(w, cx),
                     "n" => windows::open_desktop(vec![], cx).detach_and_log_err(cx),
                     "t" => this.select(None, w, cx),
+                    "w" if k.modifiers.shift => {
+                        if let Some(i) = this.active {
+                            this.close_others(i, w, cx);
+                        }
+                    }
                     "w" => {
                         if let Some(i) = this.active {
                             this.close(i, w, cx)
                         }
                     }
                     "o" => this.open_files(w, cx),
-                    "]" | "[" if !this.tabs.is_empty() => {
-                        let n = this.tabs.len();
-                        let i =
-                            (this.active.unwrap_or(0) + if k.key == "]" { 1 } else { n - 1 }) % n;
-                        this.select(Some(i), w, cx)
+                    "]" | "["
+                        if !k.modifiers.shift
+                            && this.active.is_some_and(|i| {
+                                matches!(this.tabs[i].read(cx).spec.kind, Kind::Diff | Kind::Edit)
+                            }) =>
+                    {
+                        return
                     }
+                    "]" | "[" | "}" | "{" => {
+                        this.cycle_tab(matches!(k.key.as_str(), "]" | "}"), w, cx)
+                    }
+                    "tab" if k.modifiers.control => this.cycle_tab(!k.modifiers.shift, w, cx),
                     _ => return,
                 }
                 cx.stop_propagation();
@@ -886,45 +1000,17 @@ impl Render for Desktop {
                             .min_w_0()
                             .overflow_x_scroll()
                             .h_full()
-                            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                                let p = tab.read(cx);
-                                let (_, name, color) = p.spec.kind.info();
-                                div()
-                                    .id(("tab", i))
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .max_w(px(266.))
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .cursor_pointer()
-                                    .border_r_1()
-                                    .border_color(t.border)
-                                    .when(self.active == Some(i), |d| {
-                                        d.bg(t.background).border_t_2().border_color(rgb(0x3280e5))
-                                    })
-                                    .hover(|d| d.bg(t.accent))
-                                    .child(icon(name).text_color(rgb(color)))
-                                    .child(div().truncate().child(p.spec.title()))
-                                    .child(
-                                        div()
-                                            .id(("close", i))
-                                            .rounded_sm()
-                                            .hover(|d| d.bg(t.border))
-                                            .child(
-                                                icon(if p.dirty() { "circle-dot" } else { "x" })
-                                                    .size(px(14.)),
-                                            )
-                                            .on_click(cx.listener(move |this, _, w, cx| {
-                                                cx.stop_propagation();
-                                                this.close(i, w, cx)
-                                            })),
-                                    )
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        this.select(Some(i), w, cx)
-                                    }))
-                            })),
+                            .track_scroll(&self.tab_scroll)
+                            .children(
+                                self.tabs
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, tab)| self.tab(i, tab, cx)),
+                            ),
                     )
+                    .when(!cfg!(target_os = "macos"), |d| {
+                        d.child(edit_menu::window_menu(page))
+                    })
                     .child(self.window_menu(cx))
                     .child(self.settings_button())
                     .child(
@@ -989,8 +1075,20 @@ gpui_kit::actions!(
         MergeWindows,
         SaveSession,
         ExportReport,
-        NewText,
-        NewFolder,
+        NewTab,
+        OpenFiles,
+        CloseOtherTabs,
+        PreviousTab,
+        NextTab,
+        SessionRules,
+        SwapSides,
+        FindNext,
+        FindPrevious,
+        GoToLine,
+        ToggleNumbers,
+        ToggleSpaces,
+        ToggleSyntax,
+        ToggleWrap,
         OpenWorkspace,
         SaveWorkspace,
         CloseTab,
@@ -1008,18 +1106,16 @@ pub fn run(args: &GuiArgs) -> i32 {
     let startup = settings::StartupLanguage(crate::i18n::current());
     let settings = settings::Settings::load();
     settings.set_startup_options();
-    let mut specs = match initial(args) {
-        Ok(s) => s,
+    let (specs, warning) = match settings.initial_tabs(args) {
+        Ok(s) => (s, None),
+        Err(e) if args.workspace.is_none() && settings.has_startup_workspace() => {
+            (vec![], Some(e.to_string()))
+        }
         Err(e) => {
             eprintln!("bcr: {e}");
             return 2;
         }
     };
-    if args.workspace.is_none() {
-        for s in &mut specs {
-            settings.apply_defaults(s)
-        }
-    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -1044,13 +1140,24 @@ pub fn run(args: &GuiArgs) -> i32 {
             ]);
             #[cfg(target_os = "macos")]
             cx.bind_keys([
+                KeyBinding::new("cmd-t", NewTab, None),
+                KeyBinding::new("cmd-o", OpenFiles, None),
+                KeyBinding::new("cmd-n", NewWindow, None),
+                KeyBinding::new("cmd-alt-s", SaveSession, None),
+                KeyBinding::new("cmd-shift-w", CloseOtherTabs, None),
+                KeyBinding::new("cmd-shift-[", PreviousTab, None),
+                KeyBinding::new("cmd-shift-]", NextTab, None),
+                KeyBinding::new("cmd-g", FindNext, None),
+                KeyBinding::new("cmd-shift-g", FindPrevious, None),
+                KeyBinding::new("cmd-l", GoToLine, None),
                 KeyBinding::new("cmd-w", CloseTab, None),
                 KeyBinding::new("cmd-s", SaveFile, None),
                 KeyBinding::new("cmd-shift-s", SaveAs, None),
                 KeyBinding::new("cmd-r", RefreshView, None),
                 KeyBinding::new("cmd-f", FindInPage, None),
             ]);
-            set_native_menus(cx);
+            edit_menu::shortcuts(cx);
+            edit_menu::sync_native(edit_menu::items(None, |_| false), cx);
             cx.on_action(|_: &Quit, cx| windows::quit(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -1058,13 +1165,28 @@ pub fn run(args: &GuiArgs) -> i32 {
                 }
             })
             .detach();
-            windows::open_desktop(specs, cx).detach_and_log_err(cx);
+            let main_window = windows::open_desktop(specs, cx);
+            cx.spawn(async move |cx| {
+                let (handle, _) = main_window.await?;
+                if let Some(message) = warning {
+                    handle.update(cx, |_, w, cx| {
+                        drop(w.prompt(
+                            PromptLevel::Warning,
+                            tr("打开工作空间…"),
+                            Some(&message),
+                            &[tr("关闭")],
+                            cx,
+                        ))
+                    })?;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
         });
     0
 }
 
-fn set_native_menus(cx: &mut App) {
-    use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+fn set_native_menus(edit: Menu, cx: &mut App) {
     cx.set_menus([
         Menu::new("bcr").items([
             MenuItem::action(tr("设置"), Preferences),
@@ -1072,43 +1194,55 @@ fn set_native_menus(cx: &mut App) {
             MenuItem::action(tr("退出 bcr"), Quit),
         ]),
         Menu::new(tr("会话")).items([
-            MenuItem::action(tr("新建文本比较"), NewText),
-            MenuItem::action(tr("文件夹比较"), NewFolder),
+            MenuItem::submenu(
+                Menu::new(tr("新建会话"))
+                    .items(Kind::ALL.map(|k| MenuItem::action(k.info().0, NewSession(k)))),
+            ),
+            MenuItem::action(tr("新建标签页"), NewTab),
+            MenuItem::action(tr("新建窗口"), NewWindow),
             MenuItem::separator(),
             MenuItem::action(tr("打开工作空间…"), OpenWorkspace),
             MenuItem::action(tr("保存工作空间…"), SaveWorkspace),
             MenuItem::action(tr("保存会话"), SaveSession),
+            MenuItem::action(tr("会话设置"), SessionRules),
+            MenuItem::action(tr("交换两侧"), SwapSides),
             MenuItem::separator(),
             MenuItem::action(tr("关闭标签页"), CloseTab),
-        ]),
-        Menu::new(tr("窗口")).items([
-            MenuItem::action(tr("新建窗口"), NewWindow),
-            MenuItem::action(tr("移动标签页到新窗口"), MoveTab),
-            MenuItem::action(tr("合并所有窗口"), MergeWindows),
+            MenuItem::action(tr("关闭其它标签页"), CloseOtherTabs),
         ]),
         Menu::new(tr("文件")).items([
+            MenuItem::action(tr("打开文件…"), OpenFiles),
             MenuItem::action(tr("保存文件"), SaveFile),
             MenuItem::action(tr("另存为…"), SaveAs),
             MenuItem::action(tr("重新比较"), RefreshView),
             MenuItem::action(tr("导出报告…"), ExportReport),
         ]),
+        edit,
         Menu::new(tr("比较")).items([
             MenuItem::action(tr("上一差异"), PreviousDiff),
             MenuItem::action(tr("下一差异"), NextDiff),
             MenuItem::separator(),
             MenuItem::action(tr("复制到左侧"), CopyLeft),
             MenuItem::action(tr("复制到右侧"), CopyRight),
-            MenuItem::separator(),
-            MenuItem::action(tr("查找"), FindInPage),
         ]),
-        Menu::new(tr("编辑")).items([
-            MenuItem::action(tr("撤销"), Undo),
-            MenuItem::action(tr("重做"), Redo),
-            MenuItem::separator(),
-            MenuItem::action(tr("剪切"), Cut),
-            MenuItem::action(tr("复制"), Copy),
-            MenuItem::action(tr("粘贴"), Paste),
-            MenuItem::action(tr("全选"), SelectAll),
+        Menu::new(tr("搜索")).items([
+            MenuItem::action(tr("查找"), FindInPage),
+            MenuItem::action(tr("查找下一项"), FindNext),
+            MenuItem::action(tr("查找上一项"), FindPrevious),
+            MenuItem::action(tr("转到行…"), GoToLine),
+        ]),
+        Menu::new(tr("视图")).items([
+            MenuItem::action(tr("自动换行"), ToggleWrap),
+            MenuItem::action(tr("行号"), ToggleNumbers),
+            MenuItem::action(tr("显示空白符"), ToggleSpaces),
+            MenuItem::action(tr("语法高亮"), ToggleSyntax),
+        ]),
+        Menu::new(tr("窗口")).items([
+            MenuItem::action(tr("新建窗口"), NewWindow),
+            MenuItem::action(tr("选择上一个标签页"), PreviousTab),
+            MenuItem::action(tr("选择下一个标签页"), NextTab),
+            MenuItem::action(tr("移动标签页到新窗口"), MoveTab),
+            MenuItem::action(tr("合并所有窗口"), MergeWindows),
         ]),
     ]);
 }

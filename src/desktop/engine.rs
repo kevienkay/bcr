@@ -30,13 +30,14 @@ pub struct Model {
 
 #[cfg(test)]
 pub fn compare(text: [String; 2], opts: &ViewOptions) -> Result<Model> {
-    compare_aligned(text, opts, &[])
+    compare_aligned(text, opts, &[], &[])
 }
 
 pub fn compare_aligned(
     text: [String; 2],
     opts: &ViewOptions,
     anchors: &[[usize; 2]],
+    replacements: &[[String; 2]],
 ) -> Result<Model> {
     let patterns = opts
         .ignore_lines
@@ -46,13 +47,23 @@ pub fn compare_aligned(
     let lines = text
         .each_ref()
         .map(|s| s.split_inclusive('\n').collect::<Vec<_>>());
-    let keys = lines.each_ref().map(|ls| {
-        ls.iter()
+    let keys = [0, 1].map(|side| {
+        lines[side]
+            .iter()
             .map(|v| {
                 let line = v.strip_suffix('\n').unwrap_or(v);
+                let mut comparison = std::borrow::Cow::Borrowed(line);
+                if side == 0 {
+                    for [from, to] in replacements {
+                        if !from.is_empty() && comparison.contains(from.as_str()) {
+                            comparison =
+                                std::borrow::Cow::Owned(comparison.replace(from.as_str(), to));
+                        }
+                    }
+                }
                 (
                     normalize_line(
-                        line,
+                        &comparison,
                         opts.ignore_whitespace,
                         opts.ignore_trailing,
                         opts.ignore_case,

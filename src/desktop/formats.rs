@@ -16,6 +16,8 @@ pub struct TableFiles {
     pub aligned: Vec<csvcmp::AlignedRow>,
     pub delimiters: [char; 2],
     pub hide_equal_columns: bool,
+    pub anchors: Vec<[usize; 2]>,
+    saved: [blake3::Hash; 2],
 }
 impl TableFiles {
     pub fn load(s: &Spec) -> Result<Self> {
@@ -25,17 +27,26 @@ impl TableFiles {
         let delimiters = s.paths().map(|v| if ext(v) == "tsv" { '\t' } else { ',' });
         let tables =
             [0, 1].map(|side| Table::new(&sources[side].file.text, delimiters[side], false));
+        let saved = [0, 1].map(|side| {
+            blake3::hash(csvcmp::serialize_csv(&tables[side], delimiters[side]).as_bytes())
+        });
         Ok(Self {
             sources,
             tables,
             aligned: vec![],
             delimiters,
             hide_equal_columns: false,
+            anchors: vec![],
+            saved,
         })
     }
     pub fn rows(&mut self, key: Option<&str>) -> (Vec<Row>, String) {
         let [a, b] = &self.tables;
-        let (aligned, stats) = csvcmp::align_tables(a, b, key);
+        let (aligned, stats) = if self.anchors.is_empty() {
+            csvcmp::align_tables(a, b, key)
+        } else {
+            csvcmp::align_at_rows(a, b, key, &self.anchors)
+        };
         self.aligned = aligned;
         let changed = self.visible_columns();
         let render = |cells: &[String]| {
@@ -109,6 +120,15 @@ impl TableFiles {
             .and_then(|i| self.aligned.get(i))
             .map_or([None, None], |r| [r.a_no, r.b_no])
     }
+    fn digest(&self, side: usize) -> blake3::Hash {
+        blake3::hash(csvcmp::serialize_csv(&self.tables[side], self.delimiters[side]).as_bytes())
+    }
+    pub fn mark_saved(&mut self, side: usize) {
+        self.saved[side] = self.digest(side);
+    }
+    pub fn is_modified(&self, side: usize) -> bool {
+        self.saved[side] != self.digest(side)
+    }
     pub fn serialize(&self, side: usize) -> String {
         let mut text = csvcmp::serialize_csv(&self.tables[side], self.delimiters[side]);
         if self.sources[side].file.text.contains("\r\n")
@@ -175,6 +195,12 @@ impl HexFiles {
         bytes.splice(start..end, value.iter().copied());
         Ok(())
     }
+    pub fn is_modified(&self, side: usize) -> bool {
+        self.saved[side].map_or_else(
+            || !self.bytes[side].is_empty(),
+            |saved| saved != blake3::hash(&self.bytes[side]),
+        )
+    }
     pub fn line(&self, side: usize, line: usize) -> &[u8] {
         let bytes = &self.bytes[side];
         &bytes[(line * 16).min(bytes.len())..((line + 1) * 16).min(bytes.len())]
@@ -182,16 +208,19 @@ impl HexFiles {
 }
 
 pub fn parse_hex(value: &str) -> Result<Vec<u8>> {
-    let bytes: Vec<_> = value.split_whitespace().flat_map(str::bytes).collect();
-    ensure!(
-        bytes.len().is_multiple_of(2) && bytes.len() <= 32,
-        "请输入最多 16 个完整的十六进制字节"
-    );
-    bytes
+    let bytes = parse_hex_selection(value)?;
+    ensure!(bytes.len() <= 16, "请输入最多 16 个完整的十六进制字节");
+    Ok(bytes)
+}
+
+pub fn parse_hex_selection(value: &str) -> Result<Vec<u8>> {
+    let digits: Vec<_> = value.split_whitespace().flat_map(str::bytes).collect();
+    ensure!(digits.len().is_multiple_of(2), "请输入完整的十六进制字节");
+    digits
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|p| Ok(u8::from_str_radix(std::str::from_utf8(p)?, 16)?))
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
 

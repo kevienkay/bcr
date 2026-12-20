@@ -51,7 +51,7 @@ pub struct CsvArgs {
 }
 
 /// 解析后的表格：表头 + 数据行
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Table {
     /// 列名（无表头时用 "col0/col1/..." 代替）
     pub(crate) headers: Vec<String>,
@@ -331,6 +331,68 @@ pub(crate) fn align_tables(a: &Table, b: &Table, key: Option<&str>) -> (Vec<Alig
 }
 
 /// 对比一对已对齐的行：返回状态与变化列索引
+#[cfg(not(feature = "legacy-egui"))]
+pub(crate) fn align_at_rows(
+    a: &Table,
+    b: &Table,
+    key: Option<&str>,
+    anchors: &[[usize; 2]],
+) -> (Vec<AlignedRow>, RowStats) {
+    let mut rows = Vec::new();
+    let mut stats = RowStats::default();
+    let mut start = [0, 0];
+    let lengths = [a.rows.len(), b.rows.len()];
+    for (end, forced) in anchors
+        .iter()
+        .copied()
+        .map(|x| (x, true))
+        .chain([(lengths, false)])
+    {
+        if (0..2).any(|side| {
+            end[side] < start[side]
+                || end[side] > lengths[side]
+                || forced && end[side] == lengths[side]
+        }) {
+            continue;
+        }
+        let sub = [a, b]
+            .into_iter()
+            .enumerate()
+            .map(|(side, t)| Table {
+                headers: t.headers.clone(),
+                rows: t.rows[start[side]..end[side]].to_vec(),
+            })
+            .collect::<Vec<_>>();
+        let (chunk, count) = align_tables(&sub[0], &sub[1], key);
+        rows.extend(chunk.into_iter().map(|mut row| {
+            row.a_no = row.a_no.map(|i| i + start[0]);
+            row.b_no = row.b_no.map(|i| i + start[1]);
+            row
+        }));
+        stats.same += count.same;
+        stats.modified += count.modified;
+        stats.left_only += count.left_only;
+        stats.right_only += count.right_only;
+        if forced {
+            let (status, changed_cols) =
+                compare_row_cells(&a.headers, &a.rows[end[0]], &b.headers, &b.rows[end[1]]);
+            if status == RowStatus::Same {
+                stats.same += 1;
+            } else {
+                stats.modified += 1;
+            }
+            rows.push(AlignedRow {
+                a_no: Some(end[0]),
+                b_no: Some(end[1]),
+                status,
+                changed_cols,
+            });
+            start = end.map(|i| i + 1);
+        }
+    }
+    (rows, stats)
+}
+
 fn compare_row_cells(
     _a_headers: &[String],
     a_row: &[String],

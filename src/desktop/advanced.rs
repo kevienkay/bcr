@@ -144,14 +144,7 @@ impl Page {
                                         }
                                         let input = p.option.read(cx).value();
                                         let input = input.trim();
-                                        let rules = || {
-                                            input
-                                                .split(',')
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_string)
-                                                .collect()
-                                        };
+                                        let rules = || super::rules::split_patterns(input);
                                         match index {
                                             0 | 1 => {
                                                 if input.is_empty() {

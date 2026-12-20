@@ -13,8 +13,12 @@ use std::{rc::Rc, time::Duration};
 
 #[path = "advanced.rs"]
 mod advanced;
+#[path = "edit_commands.rs"]
+mod edit_commands;
 #[path = "operations.rs"]
 mod operations;
+#[path = "rules.rs"]
+mod rules;
 
 enum Loaded {
     Text(Box<([Source; 2], Model)>),
@@ -25,7 +29,7 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
         let sources = text.each_ref().map(|s| Source::decode(s.as_bytes()));
         return Ok(Loaded::Text(Box::new((
             sources,
-            engine::compare_aligned(text.clone(), &spec.opts, &[])?,
+            engine::compare_aligned(text.clone(), &spec.opts, &[], &spec.replacements)?,
         ))));
     }
     match spec.kind {
@@ -54,7 +58,7 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
                 sources[1].file.text = patch.right;
             }
             let text = sources.each_ref().map(|s| s.file.text.clone());
-            let model = engine::compare_aligned(text, &spec.opts, &[])?;
+            let model = engine::compare_aligned(text, &spec.opts, &[], &spec.replacements)?;
             Ok(Loaded::Text(Box::new((sources, model))))
         }
         kind => Ok(Loaded::Grid(kind, Box::new(Data::load(spec)?))),
@@ -78,9 +82,14 @@ pub(super) struct Page {
     picking: bool,
     stale: bool,
     wrap: bool,
+    after_copy: Option<(usize, usize)>,
+    rules_open: bool,
+    pattern_flags: [bool; 2],
+    patterns: [Entity<InputState>; 2],
     status: String,
     observed_scroll: [f64; 2],
     observed_wrap: [usize; 2],
+    observed_selection: [bool; 2],
     last_viewport: Size<Pixels>,
     sync_check_pending: bool,
     search: Entity<InputState>,
@@ -92,15 +101,20 @@ pub(super) struct Page {
     operations: bool,
     option: Entity<InputState>,
     pub busy: bool,
-    output: Entity<EditorState>,
+    pub(super) output: Entity<EditorState>,
+    generated_output: String,
+    saved_output: Option<String>,
     merge_preview: bool,
     one_merge_line: bool,
     cell: Option<(usize, usize, usize)>,
+    selected_cell: Option<(usize, usize, usize)>,
+    edit_history: edit_commands::History,
     directory_back: Vec<[String; 2]>,
     directory_forward: Vec<[String; 2]>,
     bookmarks: [Option<Position>; 2],
     anchors: Vec<[usize; 2]>,
     anchor_start: Option<(usize, usize)>,
+    merge_anchor: Option<[usize; 3]>,
     show_space: bool,
     show_syntax: bool,
     show_info: bool,
@@ -138,11 +152,18 @@ impl Page {
                 .soft_wrap(false)
                 .folding(false)
         });
+        let settings = cx
+            .try_global::<settings::Settings>()
+            .cloned()
+            .unwrap_or_default();
+        let patterns = ["*.rs, *.toml", "target/**, *.log"]
+            .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
         let editors = [0, 1].map(|_| {
             cx.new(|cx| {
                 EditorState::new(window, cx)
-                    .line_number(true)
-                    .soft_wrap(false)
+                    .line_number(!settings.hide_numbers)
+                    .show_whitespaces(settings.show_spaces)
+                    .soft_wrap(settings.wrap_text)
                     .folding(false)
                     .searchable(false)
                     .undo_group_interval(Duration::ZERO)
@@ -184,9 +205,35 @@ impl Page {
                 }
             },
         ));
+        for input in [
+            &search,
+            &replacement,
+            &line,
+            &option,
+            &patterns[0],
+            &patterns[1],
+        ] {
+            let handle = input.read(cx).focus_handle(cx).clone();
+            subs.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
+            subs.push(cx.observe_in(input, window, |_, _, _, cx| cx.notify()));
+        }
+        subs.push(cx.observe_in(&output, window, |_, _, _, cx| cx.notify()));
+        subs.push(
+            cx.subscribe_in(&output, window, |p, _, e: &InputEvent, _, cx| {
+                if matches!(e, InputEvent::Change) && p.spec.kind == Kind::Merge {
+                    p.recheck_output(cx);
+                    cx.notify();
+                }
+            }),
+        );
         for (side, editor) in editors.iter().enumerate() {
             subs.push(
                 cx.observe_in(editor, window, move |this: &mut Self, _, window, cx| {
+                    let selected = this.editors[side].read(cx).is_copyable();
+                    if selected != this.observed_selection[side] {
+                        this.observed_selection[side] = selected;
+                        cx.notify();
+                    }
                     if this.spec.kind != Kind::Edit {
                         this.coordinate(side, cx);
                         this.check_sync_next_frame(window, cx);
@@ -225,10 +272,15 @@ impl Page {
             loading: false,
             picking: false,
             stale: false,
-            wrap: false,
+            wrap: settings.wrap_text,
+            after_copy: None,
+            rules_open: false,
+            patterns,
+            pattern_flags: [true, false],
             status: String::new(),
             observed_scroll: [0.; 2],
             observed_wrap: [0; 2],
+            observed_selection: [false; 2],
             last_viewport: Size::default(),
             sync_check_pending: false,
             search,
@@ -241,20 +293,25 @@ impl Page {
             option,
             busy: false,
             output,
+            generated_output: String::new(),
+            saved_output: None,
             merge_preview: true,
             one_merge_line: false,
             cell: None,
+            selected_cell: None,
+            edit_history: edit_commands::History::default(),
             directory_back: vec![],
             directory_forward: vec![],
             bookmarks: [None; 2],
             anchors: vec![],
             anchor_start: None,
-            show_space: false,
-            show_syntax: true,
+            merge_anchor: None,
+            show_space: settings.show_spaces,
+            show_syntax: !settings.plain_text,
             show_info: true,
-            vertical: false,
+            vertical: settings.stacked,
             locked: false,
-            line_numbers: true,
+            line_numbers: !settings.hide_numbers,
         }
     }
     fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -262,11 +319,17 @@ impl Page {
             return;
         }
         self.pending = None;
+        self.after_copy = None;
+        self.rules_open = false;
+        self.generated_output.clear();
+        self.saved_output = None;
         self.loading = false;
         self.stale = false;
         self.model = None;
         self.grid = Grid::default();
         self.cell = None;
+        self.selected_cell = None;
+        self.edit_history = edit_commands::History::default();
         self.current = None;
         self.filter = 0;
         self.modified = [false; 2];
@@ -274,6 +337,7 @@ impl Page {
         self.bookmarks = [None; 2];
         self.anchors.clear();
         self.anchor_start = None;
+        self.merge_anchor = None;
         self.focus.focus(w, cx);
         if self.spec.kind == Kind::FindFiles
             && (self.spec.left.is_empty() || self.spec.needle.is_empty())
@@ -331,7 +395,7 @@ impl Page {
         if self.spec.kind == Kind::Diff {
             self.anchors.clear();
             self.anchor_start = None;
-            self.recompare(true, w, cx)
+            self.recompare(self.after_copy.is_none(), w, cx)
         }
         cx.notify()
     }
@@ -356,6 +420,8 @@ impl Page {
         }
         let opts = self.spec.opts.clone();
         let anchors = self.anchors.clone();
+        let replacements = self.spec.replacements.clone();
+        let after_copy = self.after_copy.take();
         // Dropping the previous task cancels its continuation, including any pending install.
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
             if debounce {
@@ -371,10 +437,31 @@ impl Page {
                 return;
             };
             let result = cx
-                .background_spawn(async move { engine::compare_aligned(text, &opts, &anchors) })
+                .background_spawn(async move {
+                    engine::compare_aligned(text, &opts, &anchors, &replacements)
+                })
                 .await;
             let _ = page.update_in(cx, |this, w, cx| match result {
-                Ok(m) => this.install(m, false, w, cx),
+                Ok(m) => {
+                    let next = after_copy.and_then(|(source, end)| {
+                        // Use a stable source offset even when the number of blocks changes.
+                        let index = m.changes.partition_point(|b| b.bytes[source].start < end);
+                        if index < m.changes.len() {
+                            Some(index)
+                        } else if cx
+                            .try_global::<settings::Settings>()
+                            .is_some_and(|s| s.stop_at_end)
+                        {
+                            None
+                        } else {
+                            Some(0)
+                        }
+                    });
+                    this.install(m, false, w, cx);
+                    if let Some(i) = next {
+                        this.seek_after_layout(i, w, cx);
+                    }
+                }
                 Err(e) => {
                     this.status = e.to_string();
                     cx.notify()
@@ -464,7 +551,31 @@ impl Page {
             self.apply_filter(cx)
         }
         self.refresh_alignment_next_frame(w, cx);
+        if replace
+            && self.spec.kind != Kind::Edit
+            && self.spec.opening_line.is_none()
+            && cx
+                .try_global::<settings::Settings>()
+                .is_some_and(|s| s.first_diff)
+        {
+            self.seek_after_layout(0, w, cx);
+        }
         cx.notify()
+    }
+    fn seek_after_layout(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.filter == 2 {
+            return;
+        }
+        self.seek(index, cx);
+        // The initial layout has no line height until the first paint.
+        let weak = cx.entity().downgrade();
+        w.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |p, cx| {
+                if p.current == Some(index) {
+                    p.seek(index, cx)
+                }
+            });
+        });
     }
     fn coordinate(&mut self, side: usize, cx: &mut Context<Self>) {
         let source = self.editors[side].read(cx);
@@ -566,12 +677,15 @@ impl Page {
         self.mark(Some(index), cx)
     }
     fn navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let cycle = !cx
+            .try_global::<settings::Settings>()
+            .is_some_and(|s| s.stop_at_end);
         if !self.text() {
-            self.grid.navigate(forward, true, false);
+            self.grid.navigate(forward, true, false, cycle);
             cx.notify();
             return;
         }
-        if self.stale || self.filter == 2 {
+        if self.stale || self.filter == 2 || self.spec.kind == Kind::Edit {
             return;
         }
         let Some(model) = &self.model else { return };
@@ -579,26 +693,24 @@ impl Page {
         if n == 0 {
             return;
         }
-        let next = if let Some(i) = self.current {
-            if forward {
-                (i + 1) % n
-            } else {
-                (i + n - 1) % n
-            }
+        // For unchanged rows, start on the correct side of the insertion point.
+        let pos = if let Some(i) = self.current {
+            i + usize::from(forward)
+        } else if let Some(row) = self.grid.cursor.and_then(|i| self.grid.visible.get(i)) {
+            model.changes.partition_point(|b| b.row < *row)
+        } else if forward {
+            0
         } else {
-            // In context view, navigate from the selected unchanged row.
-            let insertion = self
-                .grid
-                .cursor
-                .and_then(|i| self.grid.visible.get(i))
-                .map_or(0, |&row| model.changes.partition_point(|b| b.row < row));
-            if forward {
-                insertion % n
-            } else {
-                (insertion + n - 1) % n
-            }
+            n
         };
-        self.seek(next, cx)
+        let next = if forward {
+            (pos < n).then_some(pos)
+        } else {
+            pos.checked_sub(1)
+        };
+        if let Some(i) = next.or_else(|| cycle.then_some(if forward { 0 } else { n - 1 })) {
+            self.seek(i, cx);
+        }
     }
     fn transfer(&mut self, to: usize, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
@@ -633,6 +745,10 @@ impl Page {
             return;
         };
         let (range, value) = m.transfer(i, to);
+        let next = cx
+            .try_global::<settings::Settings>()
+            .filter(|s| s.advance_after_copy)
+            .map(|_| (1 - to, m.changes[i].bytes[1 - to].end));
         self.filter = 0;
         self.grid = Grid::default();
         self.editors[to].update(cx, |s, cx| {
@@ -641,15 +757,12 @@ impl Page {
             s.focus(w, cx)
         });
         self.side = to;
-        self.changed(to, w, cx)
+        // replace emits Change after this update. Recompute exactly once in that handler.
+        self.after_copy = next;
     }
     fn save(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
             self.save_grid(side, ask, cx);
-            return;
-        }
-        if self.spec.kind == Kind::Merge {
-            self.save_merge(cx);
             return;
         }
         if !self.editable() || self.model.is_none() {
@@ -722,7 +835,7 @@ impl Page {
     }
     fn find_next(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.text() {
-            self.grid.navigate(!back, false, false);
+            self.grid.navigate(!back, false, false, true);
             cx.notify();
             return;
         }
@@ -762,10 +875,30 @@ impl Page {
             self.side = side;
         }
     }
+    fn show_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.remember_pane(w, cx);
+        if !self.find {
+            self.toggle_search(w, cx);
+        }
+        self.search.update(cx, |s, cx| {
+            s.focus(w, cx);
+            s.select_all(w, cx);
+        });
+    }
+
+    fn repeat_search(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.find {
+            self.toggle_search(w, cx);
+        }
+        if !self.search.read(cx).value().is_empty() {
+            self.find_next(back, w, cx);
+        }
+    }
     fn toggle_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.remember_pane(w, cx);
         self.find = !self.find;
         if self.find {
+            self.rules_open = false;
             if self.text() {
                 self.filter = 0;
             }
@@ -820,7 +953,11 @@ impl Page {
                         .enumerate()
                         .filter_map(|(i, p)| (m.tags[0][p.left?] == Tag::Equal).then_some(i))
                         .collect(),
-                    3 => m.changed_rows(3),
+                    3 => m.changed_rows(
+                        cx.try_global::<settings::Settings>()
+                            .and_then(|s| s.context_lines)
+                            .unwrap_or(3),
+                    ),
                     _ => vec![],
                 };
             }
@@ -985,18 +1122,56 @@ impl Page {
         let m = k.modifiers;
         let cmd = m.platform || m.control;
         let grid = !self.text() || self.filter != 0;
+        if self.rules_open {
+            match k.key.as_str() {
+                "escape" => self.toggle_rules(w, cx),
+                "enter" if self.spec.kind == Kind::Diff && !self.focus.is_focused(w) => return,
+                "enter" if self.spec.kind == Kind::Diff => self.toggle_rules(w, cx),
+                "enter" => self.apply_patterns(w, cx),
+                _ if self
+                    .patterns
+                    .iter()
+                    .any(|p| p.read(cx).focus_handle(cx).is_focused(w)) =>
+                {
+                    return
+                }
+                _ => {}
+            }
+            if matches!(k.key.as_str(), "escape" | "enter") {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if grid
+            && !self.find
+            && !self.option.read(cx).focus_handle(cx).is_focused(w)
+            && !self
+                .patterns
+                .iter()
+                .any(|p| p.read(cx).focus_handle(cx).is_focused(w))
+            && !self.output.read(cx).focus_handle(cx).is_focused(w)
+        {
+            use edit_menu::Command::*;
+            let op = match k.key.as_str() {
+                "z" if cmd => Some(if m.shift { Redo } else { Undo }),
+                "y" if cmd && !cfg!(target_os = "macos") => Some(Redo),
+                "a" if cmd && !m.shift => Some(SelectAll),
+                "c" if cmd => Some(Copy),
+                "v" if cmd => Some(Paste),
+                "x" if cmd => Some(Cut),
+                "delete" | "backspace" if !cmd => Some(Delete),
+                _ => None,
+            };
+            if let Some(op) = op.filter(|&op| self.edit_enabled(op, w, cx)) {
+                self.run_edit(op, w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+        }
         match k.key.as_str() {
-            "z" if cmd && self.spec.kind == Kind::Merge && !self.find => {
-                self.restore_merge(m.shift, w, cx)
-            }
-            "c" if cmd
-                && matches!(self.spec.kind, Kind::Hex | Kind::Csv)
-                && !self.find
-                && !self.operations =>
-            {
-                self.grid_edit(operations::EditGrid::Clipboard, cx)
-            }
-            "s" if cmd && self.spec.kind == Kind::Merge => self.save_merge(cx),
+            "s" if cmd && self.spec.kind == Kind::Merge => self.save_merge(w, cx),
             "s" if cmd => self.save(self.side, m.shift, cx),
             "l" if cmd && self.text() => {
                 if !self.find {
@@ -1004,26 +1179,26 @@ impl Page {
                 }
                 self.line.update(cx, |s, cx| s.focus(w, cx))
             }
-            "f" if cmd => self.toggle_search(w, cx),
+            "f" if cmd && self.spec.kind != Kind::Image => self.show_search(w, cx),
             "escape" if self.find => self.toggle_search(w, cx),
-            "f7" | "g" if cmd || k.key == "f7" => self.navigate(!m.shift, cx),
-            "down" | "up" if m.control => self.navigate(k.key == "down", cx),
-            "left" | "right" if m.control && m.shift => {
-                self.transfer(usize::from(k.key == "right"), w, cx)
-            }
-            "up" | "down" if grid && !self.find => {
-                self.grid.navigate(k.key == "down", false, m.shift);
+            "g" if cmd && self.text() => self.repeat_search(m.shift, w, cx),
+            "f7" => self.navigate(!m.shift, cx),
+            "down" | "up" if m.control && !m.alt && !m.shift => self.navigate(k.key == "down", cx),
+            "left" | "right" if m.control && m.shift => self.run_edit(
+                edit_menu::Command::CopyBlock(usize::from(k.key == "right")),
+                w,
+                cx,
+            ),
+            "up" | "down" if grid && !self.find && !cmd && !m.alt => {
+                self.grid.navigate(k.key == "down", false, m.shift, false);
                 if self.text() {
                     self.mark_filtered_row(cx)
                 }
             }
-            "enter" if grid && !self.find => {
+            "enter" if grid && !self.find && !cmd && !m.alt && !m.shift => {
                 if let Some(i) = self.grid.cursor {
                     self.open_row(i, w, cx)
                 }
-            }
-            "a" if grid && cmd && !self.find => {
-                self.grid.selected = (0..self.grid.visible.len()).collect()
             }
             "1" | "2" | "3" | "4" | "5"
                 if cmd && !matches!(self.spec.kind, Kind::Edit | Kind::Image) =>
@@ -1034,7 +1209,13 @@ impl Page {
                 }
                 self.set_filter(filter, w, cx);
             }
-            "r" if cmd => self.refresh(w, cx),
+            "r" if cmd
+                && !m.shift
+                && matches!(self.spec.kind, Kind::Dir | Kind::Sync | Kind::FolderMerge) =>
+            {
+                self.run_edit(edit_menu::Command::Refresh, w, cx)
+            }
+            "r" if cmd && !m.shift => self.refresh(w, cx),
             _ => return,
         }
         w.prevent_default();

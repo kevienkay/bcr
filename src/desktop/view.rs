@@ -84,14 +84,53 @@ fn separator(cx: &App) -> Div {
         .flex_shrink_0()
 }
 impl Page {
+    fn swap_sides(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty() {
+            return;
+        }
+        std::mem::swap(&mut self.spec.left, &mut self.spec.right);
+        self.spec.member.swap(0, 1);
+        for rule in &mut self.spec.replacements {
+            rule.swap(0, 1);
+        }
+        if let Some(text) = &mut self.spec.initial_text {
+            text.swap(0, 1);
+        }
+        self.reload(w, cx)
+    }
+    pub(super) fn can_copy(&self) -> bool {
+        if self.busy || self.loading || self.stale {
+            return false;
+        }
+        match self.spec.kind {
+            Kind::Csv | Kind::Hex => {
+                self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty)
+            }
+            Kind::Dir => !self.grid.selected.is_empty() && !self.spec.paths().contains(&""),
+            Kind::Diff => {
+                self.current.is_some() && self.filter != 2 && self.editable() && !self.locked
+            }
+            _ => false,
+        }
+    }
+    fn can_navigate(&self) -> bool {
+        if self.text() {
+            self.spec.kind != Kind::Edit
+                && self.model.as_ref().is_some_and(|m| !m.changes.is_empty())
+                && !self.stale
+                && self.filter != 2
+        } else {
+            !self.grid.visible.is_empty() && self.filter != 2
+        }
+    }
     fn toolbar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let kind = self.spec.kind;
         let dir = kind == Kind::Dir;
         // Leave room for separators and gaps. On small windows keep every
         // action reachable, with its full label and shortcut in the tooltip.
         let count = match kind {
-            Kind::Diff => 15,
-            Kind::Dir => 14,
+            Kind::Diff => 16,
+            Kind::Dir => 15,
             Kind::Merge => 16,
             Kind::Hex | Kind::Csv => 11,
             Kind::Patch => 10,
@@ -107,19 +146,8 @@ impl Page {
         let tool = |id, name: &str, label, active, enabled, cx: &App| {
             tool(id, name, label, active, enabled, width, cx)
         };
-        let has = self.model.as_ref().is_some_and(|m| !m.changes.is_empty()) && !self.stale;
-        let can_copy = if matches!(kind, Kind::Csv | Kind::Hex) {
-            self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty)
-        } else if dir {
-            !self.grid.selected.is_empty() && !self.spec.paths().contains(&"")
-        } else {
-            has && self.current.is_some() && self.filter != 2 && self.editable() && !self.locked
-        };
-        let can_nav = if self.text() {
-            has && self.filter != 2
-        } else {
-            !self.grid.visible.is_empty()
-        };
+        let can_copy = self.can_copy();
+        let can_nav = self.can_navigate();
         div()
             .id("tools")
             .on_mouse_down(
@@ -316,24 +344,23 @@ impl Page {
                         ]
                         .into_iter()
                         .map(|(id, name, label, res)| {
-                            tool(id, name, label, false, true, cx).on_click(cx.listener(
+                            tool(
+                                id,
+                                name,
+                                label,
+                                false,
+                                !self.manual_output(cx)
+                                    && self.grid.current_merge_change().is_some(),
+                                cx,
+                            )
+                            .on_click(cx.listener(
                                 move |this, _, w, cx| {
-                                    if this.grid.resolve(
-                                        res,
-                                        this.one_merge_line
-                                            && matches!(
-                                                res,
-                                                Resolution::Left
-                                                    | Resolution::Right
-                                                    | Resolution::Base
-                                            ),
-                                    ) {
-                                        this.update_merge_preview(w, cx);
-                                        this.modified[0] = this.grid.merge_dirty();
-                                        this.status = format!("已{label}")
-                                    } else {
-                                        this.status = "请先选择冲突行".into()
-                                    }
+                                    let line = this.one_merge_line
+                                        && matches!(
+                                            res,
+                                            Resolution::Left | Resolution::Base | Resolution::Right
+                                        );
+                                    this.run_edit(edit_menu::Command::Resolve(res, line), w, cx);
                                     cx.notify()
                                 },
                             ))
@@ -341,7 +368,7 @@ impl Page {
                     )
                     .child(
                         tool("merge-save", "save", "保存结果", false, true, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_merge(cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.save_merge(w, cx))),
                     )
             })
             .when(kind == Kind::Merge, |d| {
@@ -417,20 +444,23 @@ impl Page {
                             !self.dirty(),
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if this.dirty() {
-                                return;
-                            }
-                            std::mem::swap(&mut this.spec.left, &mut this.spec.right);
-                            this.spec.member.swap(0, 1);
-                            if let Some(text) = &mut this.spec.initial_text {
-                                text.swap(0, 1);
-                            }
-                            this.reload(w, cx)
-                        })),
+                        .on_click(cx.listener(|this, _, w, cx| this.swap_sides(w, cx))),
                     )
                 },
             )
+            .when(matches!(kind, Kind::Diff | Kind::Dir | Kind::Sync), |d| {
+                d.child(
+                    tool(
+                        "rules",
+                        "list-filter",
+                        "会话设置",
+                        self.rules_open,
+                        !self.loading && !self.busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(|p, _, w, cx| p.toggle_rules(w, cx))),
+                )
+            })
             .child(
                 tool(
                     "advanced-tools",
@@ -441,6 +471,7 @@ impl Page {
                     cx,
                 )
                 .on_click(cx.listener(|p, _, _, cx| {
+                    p.rules_open = false;
                     p.operations = !p.operations;
                     cx.notify()
                 })),
@@ -747,16 +778,18 @@ impl Page {
                             let text = self.editors[side].read(cx).text();
                             if line < text.lines_len() {
                                 cell = cell
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(60.))
-                                            .pr_3()
-                                            .text_right()
-                                            .text_size(px(12.))
-                                            .text_color(t.muted_foreground)
-                                            .child((line + 1).to_string()),
-                                    )
+                                    .when(self.line_numbers, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(60.))
+                                                .pr_3()
+                                                .text_right()
+                                                .text_size(px(12.))
+                                                .text_color(t.muted_foreground)
+                                                .child((line + 1).to_string()),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .truncate()
@@ -831,11 +864,14 @@ impl Page {
                                             "右侧"
                                         })),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.stale || this.spec.kind == Kind::Edit {
                                         return;
                                     }
                                     this.side = side;
+                                    if this.anchor_start.is_some_and(|(start, _)| start != side) {
+                                        this.text_operation(16, w, cx);
+                                    }
                                     let line =
                                         this.editors[side].read(cx).cursor_position().line as usize;
                                     let i = this.model.as_ref().and_then(|m| {
@@ -1025,7 +1061,7 @@ impl Page {
                                         .when(!selected && changed.contains(&col), |d| {
                                             d.bg(rgb(0xd79522).opacity(0.18))
                                         })
-                                        .when(self.cell == Some((row, side, col)), |d| {
+                                        .when(self.selected_cell == Some((row, side, col)), |d| {
                                             d.border_color(rgb(0x3c8bea)).border_1()
                                         })
                                         .child(
@@ -1036,14 +1072,34 @@ impl Page {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |p, e: &MouseDownEvent, w, cx| {
-                                                if e.click_count != 2
-                                                    || p.grid
-                                                        .data
-                                                        .table
-                                                        .as_ref()
-                                                        .and_then(|t| t.cells(side, row))
-                                                        .is_none()
+                                                if p.grid
+                                                    .data
+                                                    .table
+                                                    .as_ref()
+                                                    .and_then(|t| t.cells(side, row))
+                                                    .is_none()
                                                 {
+                                                    return;
+                                                }
+                                                p.selected_cell = Some((row, side, col));
+                                                if e.click_count == 1 {
+                                                    p.focus.focus(w, cx);
+                                                    let m = e.modifiers;
+                                                    p.grid.select(
+                                                        i,
+                                                        m.shift,
+                                                        m.control || m.platform,
+                                                    );
+                                                    p.side = side;
+                                                    p.cell = None;
+                                                    if p.anchor_start
+                                                        .is_some_and(|(start, _)| start != side)
+                                                    {
+                                                        p.align_table(w, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                    w.prevent_default();
+                                                    cx.notify();
                                                     return;
                                                 }
                                                 p.grid.select(i, false, false);
@@ -1062,7 +1118,7 @@ impl Page {
                                 }),
                         );
                 }
-                if dir && !s.is_empty() {
+                if (dir || r.group.is_some()) && !s.is_empty() {
                     let path = s.trim_end_matches('/');
                     d = d.pl(px(12. + path.matches('/').count() as f32 * 15.));
                     if let Some(g) = &r.group {
@@ -1112,11 +1168,22 @@ impl Page {
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     this.focus.focus(w, cx);
                     this.cell = None;
-                    if matches!(this.spec.kind, Kind::Csv | Kind::Hex) {
-                        this.side = usize::from(e.position.x > w.viewport_size().width / 2.);
+                    this.selected_cell = None;
+                    if matches!(this.spec.kind, Kind::Csv | Kind::Hex | Kind::Merge) {
+                        let columns = if this.spec.kind == Kind::Merge { 3 } else { 2 };
+                        this.side = ((e.position.x / (w.viewport_size().width / columns as f32))
+                            as usize)
+                            .min(columns - 1);
                     }
                     let m = e.modifiers;
                     this.grid.select(i, m.shift, m.control || m.platform);
+                    if this.spec.kind == Kind::Merge
+                        && this.anchor_start.is_some_and(|(side, _)| side != this.side)
+                    {
+                        this.align_merge(w, cx);
+                        cx.notify();
+                        return;
+                    }
                     let index = this.grid.visible[i];
                     if e.click_count == 2 || this.grid.data.rows[index].group.is_some() {
                         this.open_row(i, w, cx)
@@ -1226,30 +1293,33 @@ impl Render for Page {
                     .filter(|(i, _)| (*i == 2) == self.grid.overlay)
                     .map(|(i, image)| {
                         let zoom = self.spec.image.zoom;
-                        if zoom == 0 {
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    img(image.clone())
-                                        .object_fit(ObjectFit::Contain)
-                                        .size_full(),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id(("zoom", i))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_scroll()
-                                .child(
-                                    img(image.clone())
-                                        .w(relative(zoom as f32 / 100.))
-                                        .h(relative(zoom as f32 / 100.))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .into_any_element()
-                        }
+                        div()
+                            .id(("picture-pane", i))
+                            .flex_1()
+                            .min_w_0()
+                            .when(zoom != 0, |d| d.overflow_scroll())
+                            .when(
+                                self.grid.overlay_selected && (i == 2 || i == self.side),
+                                |d| d.border_1().border_color(rgb(0x368bee)),
+                            )
+                            .on_click(cx.listener(move |p, _, w, cx| {
+                                if i != 2 {
+                                    p.side = i;
+                                }
+                                p.grid.overlay_selected = true;
+                                p.focus.focus(w, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                img(image.clone())
+                                    .when(zoom == 0, |d| {
+                                        d.object_fit(ObjectFit::Contain).size_full()
+                                    })
+                                    .when(zoom != 0, |d| {
+                                        d.w(relative(zoom as f32 / 100.))
+                                            .h(relative(zoom as f32 / 100.))
+                                    }),
+                            )
                     }),
             )
         } else if self.text() && self.filter == 0 {
@@ -1267,15 +1337,51 @@ impl Render for Page {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::keys))
             .on_action(cx.listener(|p, _: &ExportReport, _, cx| p.report(cx)))
+            .key_context(self.edit_context())
+            .on_action(cx.listener(|p, a: &edit_menu::EditAction, w, cx| p.run_edit(a.0, w, cx)))
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Undo, w, cx| {
+                    p.run_basic(edit_menu::Command::Undo, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Redo, w, cx| {
+                    p.run_basic(edit_menu::Command::Redo, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Cut, w, cx| {
+                    p.run_basic(edit_menu::Command::Cut, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Copy, w, cx| {
+                    p.run_basic(edit_menu::Command::Copy, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Paste, w, cx| {
+                    p.run_basic(edit_menu::Command::Paste, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Delete, w, cx| {
+                    p.run_basic(edit_menu::Command::Delete, w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &gpui_kit::component::input::SelectAll, w, cx| {
+                    p.run_basic(edit_menu::Command::SelectAll, w, cx)
+                }),
+            )
             .when(self.spec.kind == Kind::Merge, |d| {
-                use gpui_kit::component::input::{Redo, Undo};
-                d.on_action(cx.listener(|p, _: &Undo, w, cx| p.restore_merge(false, w, cx)))
-                    .on_action(cx.listener(|p, _: &Redo, w, cx| p.restore_merge(true, w, cx)))
-                    .on_action(cx.listener(|p, _: &SaveFile, _, cx| p.save_merge(cx)))
+                d.on_action(cx.listener(|p, _: &SaveFile, w, cx| p.save_merge(w, cx)))
             })
             .on_action(cx.listener(|this, _: &RefreshView, w, cx| this.refresh(w, cx)))
-            .on_action(cx.listener(|this, _: &PreviousDiff, _, cx| this.navigate(false, cx)))
-            .on_action(cx.listener(|this, _: &NextDiff, _, cx| this.navigate(true, cx)))
+            .when(self.can_navigate(), |d| {
+                d.on_action(cx.listener(|this, _: &PreviousDiff, _, cx| this.navigate(false, cx)))
+                    .on_action(cx.listener(|this, _: &NextDiff, _, cx| this.navigate(true, cx)))
+            })
             .when(
                 self.editable() || matches!(self.spec.kind, Kind::Csv | Kind::Hex),
                 |d| {
@@ -1287,22 +1393,53 @@ impl Render for Page {
                     )
                 },
             )
-            .when(
-                matches!(
-                    self.spec.kind,
-                    Kind::Dir | Kind::Diff | Kind::Csv | Kind::Hex
-                ),
-                |d| {
-                    d.on_action(cx.listener(|this, _: &CopyLeft, w, cx| this.transfer(0, w, cx)))
-                        .on_action(
-                            cx.listener(|this, _: &CopyRight, w, cx| this.transfer(1, w, cx)),
-                        )
-                },
-            )
+            .when(self.can_copy(), |d| {
+                d.on_action(cx.listener(|this, _: &CopyLeft, w, cx| this.transfer(0, w, cx)))
+                    .on_action(cx.listener(|this, _: &CopyRight, w, cx| this.transfer(1, w, cx)))
+            })
             .when(self.spec.kind != Kind::Image, |d| {
-                d.on_action(cx.listener(|this, _: &FindInPage, w, cx| this.toggle_search(w, cx)))
+                d.on_action(cx.listener(|this, _: &FindInPage, w, cx| this.show_search(w, cx)))
+            })
+            .when(
+                matches!(self.spec.kind, Kind::Diff | Kind::Dir | Kind::Sync)
+                    && !self.loading
+                    && !self.busy,
+                |d| d.on_action(cx.listener(|p, _: &SessionRules, w, cx| p.toggle_rules(w, cx))),
+            )
+            .when(
+                !self.dirty()
+                    && matches!(
+                        self.spec.kind,
+                        Kind::Diff
+                            | Kind::Dir
+                            | Kind::Sync
+                            | Kind::Image
+                            | Kind::Media
+                            | Kind::Hex
+                            | Kind::Csv
+                    ),
+                |d| d.on_action(cx.listener(|p, _: &SwapSides, w, cx| p.swap_sides(w, cx))),
+            )
+            .when(self.text(), |d| {
+                d.on_action(cx.listener(|p, _: &FindNext, w, cx| p.repeat_search(false, w, cx)))
+                    .on_action(
+                        cx.listener(|p, _: &FindPrevious, w, cx| p.repeat_search(true, w, cx)),
+                    )
+                    .on_action(cx.listener(|p, _: &GoToLine, w, cx| {
+                        if !p.find {
+                            p.toggle_search(w, cx);
+                        }
+                        p.line.update(cx, |s, cx| s.focus(w, cx))
+                    }))
+                    .on_action(cx.listener(|p, _: &ToggleWrap, w, cx| p.toggle_wrap(w, cx)))
+                    .on_action(
+                        cx.listener(|p, _: &ToggleNumbers, w, cx| p.text_operation(7, w, cx)),
+                    )
+                    .on_action(cx.listener(|p, _: &ToggleSpaces, w, cx| p.text_operation(8, w, cx)))
+                    .on_action(cx.listener(|p, _: &ToggleSyntax, w, cx| p.text_operation(9, w, cx)))
             })
             .child(self.toolbar(cx))
+            .when(self.rules_open, |d| d.child(self.rules_bar(cx)))
             .when(
                 self.operations || matches!(self.spec.kind, Kind::Sync | Kind::FindFiles),
                 |d| d.child(self.advanced_bar(cx)),
@@ -1374,16 +1511,25 @@ impl Render for Page {
                             .min_h(px(130.))
                             .border_t_1()
                             .border_color(t.border)
-                            .child(div().px_3().py_1().bg(chrome(cx)).child(tr("结果预览")))
                             .child(
-                                div().flex_1().min_h_0().child(
-                                    Editor::new(&self.output)
-                                        .h_full()
-                                        .w_full()
-                                        .readonly(true)
-                                        .bordered(false),
-                                ),
-                            ),
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .flex()
+                                    .gap_3()
+                                    .bg(chrome(cx))
+                                    .child(tr("合并结果"))
+                                    .when(self.manual_output(cx), |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(t.muted_foreground)
+                                                .child(tr("结果已手动编辑")),
+                                        )
+                                    }),
+                            )
+                            .child(div().flex_1().min_h_0().child(
+                                Editor::new(&self.output).h_full().w_full().bordered(false),
+                            )),
                     )
                 },
             )

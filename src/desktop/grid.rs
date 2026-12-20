@@ -17,6 +17,7 @@ pub struct Row {
     pub tag: Tag,
     pub file: Option<FileEntry>,
     pub group: Option<String>,
+    pub plan_path: Option<String>,
 }
 impl Row {
     pub fn new(cells: Vec<String>, tag: Tag) -> Self {
@@ -25,6 +26,7 @@ impl Row {
             tag,
             file: None,
             group: None,
+            plan_path: None,
         }
     }
 }
@@ -62,7 +64,19 @@ impl Data {
             Kind::Dir => {
                 let content = s.compare_content.unwrap_or(true);
                 let moves = s.detect_moves.unwrap_or(false);
-                let result = if Path::new(l).is_dir() && Path::new(r).is_dir() {
+                let result = if s.uncached {
+                    compare::compare_vfs_with_cache(
+                        &*vfs::open(l)?,
+                        &*vfs::open(r)?,
+                        &filter,
+                        content,
+                        moves,
+                        false,
+                        false,
+                        false,
+                        false,
+                    )?
+                } else if Path::new(l).is_dir() && Path::new(r).is_dir() {
                     compare::compare_dirs(Path::new(l), Path::new(r), &filter, content, moves)?
                 } else {
                     compare::compare_vfs(&*vfs::open(l)?, &*vfs::open(r)?, &filter, content, moves)?
@@ -108,6 +122,7 @@ impl Data {
                         cells: cells.into(),
                         file: Some(file),
                         group: None,
+                        plan_path: None,
                         tag,
                     });
                 }
@@ -115,6 +130,7 @@ impl Data {
                     d.rows.push(Row {
                         cells: vec![g.clone(), g.clone()],
                         group: Some(g),
+                        plan_path: None,
                         tag: Tag::Equal,
                         file: None,
                     })
@@ -136,9 +152,12 @@ impl Data {
                             | SyncOp::Conflict { .. } => Tag::Delete,
                             _ => Tag::Replace,
                         };
-                        Row::new(vec![op.tag().into(), op.describe()], tag)
+                        let mut row = Row::new(vec![op.tag().into(), op.describe()], tag);
+                        row.plan_path = Some(op.rel().to_owned());
+                        row
                     })
                     .collect();
+                d.add_plan_groups();
                 d.summary = format!(
                     "{} · {} 项操作",
                     s.sync_mode.label(),
@@ -168,18 +187,7 @@ impl Data {
                     original.ends_with('\n'),
                 ));
                 let view = mergeview::build_merge_view(&b.file.text, &l.file.text, &r.file.text);
-                for row in &view.rows {
-                    let cells = [&row.left, &row.base, &row.right]
-                        .map(|c| c.as_ref().map(|v| v.text.clone()).unwrap_or_default());
-                    let tag = match row.kind {
-                        mergeview::BlockKind::Context => Tag::Equal,
-                        mergeview::BlockKind::Conflict => Tag::Delete,
-                        _ => Tag::Replace,
-                    };
-                    d.rows.push(Row::new(cells.into(), tag));
-                }
-                d.merge = Some(view);
-                d.merge_summary();
+                d.set_merge(view);
             }
             Kind::FolderMerge => {
                 let (plan, stats) = merge3::build_merge3_plan(
@@ -190,7 +198,7 @@ impl Data {
                     true,
                 )?;
                 for item in &plan {
-                    d.rows.push(Row::new(
+                    let mut row = Row::new(
                         vec![
                             item.rel.clone(),
                             format!("{}    {}", item.op, item.from.as_deref().unwrap_or("")),
@@ -200,8 +208,37 @@ impl Data {
                         } else {
                             Tag::Replace
                         },
-                    ))
+                    );
+                    row.plan_path = Some(item.rel.clone());
+                    d.rows.push(row);
                 }
+                if let (Ok(left), Ok(right)) = (
+                    vfs::open(l).and_then(|v| v.scan(&filter)),
+                    vfs::open(r).and_then(|v| v.scan(&filter)),
+                ) {
+                    for row in &mut d.rows {
+                        let Some(path) = &row.plan_path else {
+                            continue;
+                        };
+                        let left = left.get(path).cloned();
+                        let right = right.get(path).cloned();
+                        let status = match (&left, &right) {
+                            (Some(_), None) => FileStatus::LeftOnly,
+                            (None, Some(_)) => FileStatus::RightOnly,
+                            (Some(_), Some(_)) => FileStatus::Differ,
+                            (None, None) => continue,
+                        };
+                        row.file = Some(FileEntry {
+                            rel: path.clone(),
+                            status,
+                            left,
+                            right,
+                            moved_to: None,
+                            attrs_differ: false,
+                        });
+                    }
+                }
+                d.add_plan_groups();
                 d.summary = format!(
                     "计划 {} 项    冲突 {}    输出到 {}",
                     plan.len(),
@@ -328,18 +365,72 @@ impl Data {
         }
         Some((text, unresolved))
     }
-    fn merge_summary(&mut self) {
+    fn add_plan_groups(&mut self) {
+        let groups = self
+            .rows
+            .iter()
+            .filter_map(|r| r.plan_path.as_deref())
+            .flat_map(|path| {
+                path.match_indices('/')
+                    .map(move |(i, _)| path[..=i].to_owned())
+            })
+            .collect::<BTreeSet<_>>();
+        self.rows.extend(groups.into_iter().map(|path| {
+            let mut row = Row::new(vec![path.clone(), String::new()], Tag::Equal);
+            row.group = Some(path);
+            row
+        }));
+    }
+
+    pub(super) fn set_merge(&mut self, view: MergeView) {
+        self.rows = view
+            .rows
+            .iter()
+            .map(|row| {
+                let cells = [&row.left, &row.base, &row.right]
+                    .map(|c| c.as_ref().map(|x| x.text.clone()).unwrap_or_default());
+                let tag = match row.kind {
+                    mergeview::BlockKind::Context => Tag::Equal,
+                    mergeview::BlockKind::Conflict => Tag::Delete,
+                    _ => Tag::Replace,
+                };
+                Row::new(cells.into(), tag)
+            })
+            .collect();
+        self.merge = Some(view);
+        self.merge_summary();
+    }
+
+    pub(super) fn merge_summary(&mut self) {
         if let Some(m) = &self.merge {
-            self.summary = format!(
-                "{} 处冲突    {} 处待解决",
-                m.conflicts,
-                m.conflict_block_indices
-                    .iter()
-                    .filter(|&&i| m.blocks[i].resolution == Resolution::Auto
-                        && (m.blocks[i].line_res.is_empty()
-                            || m.blocks[i].line_res.iter().any(Option::is_none)))
-                    .count()
-            )
+            let conflicts = m
+                .blocks
+                .iter()
+                .filter(|b| b.kind == mergeview::BlockKind::Conflict || b.forced_conflict);
+            let pending = conflicts
+                .clone()
+                .filter(|b| {
+                    b.resolution == Resolution::Auto
+                        && (b.line_res.is_empty() || b.line_res.iter().any(Option::is_none))
+                })
+                .count();
+            self.summary = format!("{} 处冲突    {pending} 处待解决", conflicts.count());
+            for (&start, &index) in m.diff_rows.iter().zip(&m.diff_block_indices) {
+                let block = &m.blocks[index];
+                let count = block
+                    .left
+                    .len()
+                    .max(block.base.len())
+                    .max(block.right.len());
+                let tag = if block.kind == mergeview::BlockKind::Conflict || block.forced_conflict {
+                    Tag::Delete
+                } else {
+                    Tag::Replace
+                };
+                for row in &mut self.rows[start..start + count] {
+                    row.tag = tag;
+                }
+            }
         }
     }
     pub fn execute(s: &Spec, plan: &[merge3::Merge3PlanItem]) -> Result<usize> {
@@ -367,10 +458,11 @@ impl Row {
             .as_ref()
             .map(|f| f.rel.as_str())
             .or(self.group.as_deref())
+            .or(self.plan_path.as_deref())
             .unwrap_or("")
     }
 }
-type MergeChoices = Vec<(Resolution, Vec<Option<Resolution>>)>;
+type MergeChoices = Vec<(Resolution, Vec<Option<Resolution>>, bool)>;
 
 #[derive(Default)]
 pub struct Grid {
@@ -381,6 +473,7 @@ pub struct Grid {
     pub cursor: Option<usize>,
     pub collapsed: BTreeSet<String>,
     pub overlay: bool,
+    pub overlay_selected: bool,
     pub reverse: bool,
     pub scroll: UniformListScrollHandle,
     merge_undo: Vec<MergeChoices>,
@@ -395,7 +488,7 @@ impl Grid {
             .map(|m| {
                 m.blocks
                     .iter()
-                    .map(|b| (b.resolution, b.line_res.clone()))
+                    .map(|b| (b.resolution, b.line_res.clone(), b.forced_conflict))
                     .collect()
             })
             .unwrap_or_default()
@@ -411,6 +504,32 @@ impl Grid {
             .is_some_and(|s| *s != self.merge_choices())
     }
 
+    pub fn can_restore_merge(&self, redo: bool) -> bool {
+        !(if redo {
+            &self.merge_redo
+        } else {
+            &self.merge_undo
+        })
+        .is_empty()
+    }
+    pub fn has_merge_history(&self) -> bool {
+        self.can_restore_merge(false) || self.can_restore_merge(true)
+    }
+    pub fn current_merge_change(&self) -> Option<(usize, usize)> {
+        let row = *self.visible.get(self.cursor?)?;
+        self.merge_change_at(row)
+    }
+    fn merge_change_at(&self, row: usize) -> Option<(usize, usize)> {
+        let view = self.data.merge.as_ref()?;
+        let block = view
+            .diff_rows
+            .partition_point(|&r| r <= row)
+            .checked_sub(1)?;
+        let b = &view.blocks[view.diff_block_indices[block]];
+        let offset = row - view.diff_rows[block];
+        (offset < b.left.len().max(b.right.len()).max(b.base.len()))
+            .then_some((view.diff_block_indices[block], offset))
+    }
     pub fn restore_merge(&mut self, redo: bool) -> bool {
         let Some(choices) = (if redo {
             &mut self.merge_redo
@@ -428,7 +547,8 @@ impl Grid {
         })
         .push(current);
         if let Some(m) = &mut self.data.merge {
-            for (b, (resolution, lines)) in m.blocks.iter_mut().zip(choices) {
+            for (b, (resolution, lines, forced)) in m.blocks.iter_mut().zip(choices) {
+                b.forced_conflict = forced;
                 b.resolution = resolution;
                 b.line_res = lines;
             }
@@ -478,7 +598,11 @@ impl Grid {
                         .filter(|v| parents.contains(v.as_str()))
                         .map(|_| i)
                 }));
-            self.visible.sort_unstable();
+            if !self.data.sync.is_empty() || self.data.plan.is_some() {
+                self.visible.sort_by_key(|&i| self.data.rows[i].path());
+            } else {
+                self.visible.sort_unstable();
+            }
         }
         if self.reverse {
             self.visible.reverse()
@@ -499,7 +623,7 @@ impl Grid {
         }
         self.cursor = Some(i)
     }
-    pub fn navigate(&mut self, forward: bool, diff: bool, shift: bool) {
+    pub fn navigate(&mut self, forward: bool, diff: bool, shift: bool, cycle: bool) {
         let n = self.visible.len();
         if n == 0 {
             return;
@@ -511,11 +635,21 @@ impl Grid {
             } else {
                 (start + n - step) % n
             };
+            if !cycle && self.cursor.is_some() && (if forward { i <= start } else { i >= start }) {
+                break;
+            }
             let index = self.visible[i];
             if diff
                 && !self.data.merge.as_ref().map_or_else(
                     || self.data.rows[index].tag != Tag::Equal,
-                    |m| m.conflict_rows.contains(&index),
+                    |_| {
+                        self.merge_change_at(index).is_some_and(|(i, offset)| {
+                            let block = &self.data.merge.as_ref().unwrap().blocks[i];
+                            offset == 0
+                                && (block.kind == mergeview::BlockKind::Conflict
+                                    || block.forced_conflict)
+                        })
+                    },
                 )
             {
                 continue;
@@ -526,28 +660,68 @@ impl Grid {
         }
     }
     pub fn resolve(&mut self, res: Resolution, line_only: bool) -> bool {
+        let Some((block, offset)) = self.current_merge_change() else {
+            return false;
+        };
         let before = self.merge_choices();
-        let Some(view) = self.data.merge.as_mut() else {
+        let selected = self.selected_merge_blocks(block, line_only);
+        let view = self.data.merge.as_mut().unwrap();
+        for index in selected {
+            let b = &mut view.blocks[index];
+            if line_only {
+                let line_count = b.left.len().max(b.right.len()).max(b.base.len());
+                b.line_res.resize(line_count, None);
+                b.line_res[offset] = Some(res);
+            } else {
+                b.resolution = res;
+                b.line_res.clear();
+            }
+        }
+        self.record_merge(before)
+    }
+
+    pub fn toggle_conflict(&mut self) -> bool {
+        let Some((block, _)) = self.current_merge_change() else {
             return false;
         };
-        let Some(i) = self.cursor else { return false };
-        let row = self.visible[i];
-        let Some(block) = view.diff_rows.partition_point(|&r| r <= row).checked_sub(1) else {
-            return false;
-        };
-        let b = &mut view.blocks[view.diff_block_indices[block]];
-        let offset = row - view.diff_rows[block];
-        let line_count = b.left.len().max(b.right.len()).max(b.base.len());
-        if b.kind != mergeview::BlockKind::Conflict || offset >= line_count {
-            return false;
+        let before = self.merge_choices();
+        let items = self.selected_merge_blocks(block, false);
+        let view = self.data.merge.as_mut().unwrap();
+        for i in items {
+            let b = &mut view.blocks[i];
+            let pending = (b.kind == mergeview::BlockKind::Conflict || b.forced_conflict)
+                && b.resolution == Resolution::Auto
+                && (b.line_res.is_empty() || b.line_res.iter().any(Option::is_none));
+            if pending {
+                if b.kind == mergeview::BlockKind::Conflict {
+                    // Resolve only the remaining lines, keeping explicit prior choices.
+                    b.resolution = Resolution::Left;
+                } else {
+                    b.forced_conflict = false;
+                }
+            } else {
+                b.forced_conflict = b.kind != mergeview::BlockKind::Conflict;
+                b.resolution = Resolution::Auto;
+                b.line_res.clear();
+            }
         }
-        if line_only {
-            b.line_res.resize(line_count, None);
-            b.line_res[offset] = Some(res);
-        } else {
-            b.resolution = res;
-            b.line_res.clear();
+        self.record_merge(before)
+    }
+
+    fn selected_merge_blocks(&self, current: usize, line: bool) -> BTreeSet<usize> {
+        let mut indices = BTreeSet::from([current]);
+        if !line {
+            indices.extend(
+                self.selected
+                    .iter()
+                    .filter_map(|&i| self.visible.get(i))
+                    .filter_map(|&row| self.merge_change_at(row).map(|(block, _)| block)),
+            );
         }
+        indices
+    }
+
+    fn record_merge(&mut self, before: MergeChoices) -> bool {
         if before == self.merge_choices() {
             return false;
         }

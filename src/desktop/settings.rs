@@ -3,7 +3,8 @@ use crate::i18n::Lang;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    WindowExt,
+    input::{Input, InputEvent, InputState},
+    radio::Radio,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -12,6 +13,22 @@ use std::{collections::BTreeMap, path::PathBuf};
 pub struct Settings {
     theme: String,
     lang: String,
+    startup: Option<Kind>,
+    startup_workspace: Option<String>,
+    pub(super) adjacent_tabs: bool,
+    pub(super) child_window: bool,
+    pub(super) close_last: bool,
+    pub(super) wrap_text: bool,
+    pub(super) hide_numbers: bool,
+    pub(super) show_spaces: bool,
+    pub(super) plain_text: bool,
+    pub(super) stacked: bool,
+    pub(super) first_diff: bool,
+    pub(super) advance_after_copy: bool,
+    pub(super) stop_at_end: bool,
+    pub(super) context_lines: Option<usize>,
+    quick_compare: bool,
+    detect_moves: bool,
     window_size: Option<[f32; 2]>,
     encoding: String,
     max_size: Option<u64>,
@@ -56,11 +73,54 @@ impl Settings {
         }
     }
     pub fn apply_defaults(&self, s: &mut Spec) {
+        if matches!(s.kind, Kind::Dir | Kind::Sync) {
+            s.compare_content.get_or_insert(!self.quick_compare);
+            s.detect_moves.get_or_insert(self.detect_moves);
+        }
         s.opts.ignore_whitespace |= self.ignore_whitespace;
         s.opts.ignore_trailing |= self.ignore_trailing;
         s.opts.ignore_case |= self.ignore_case;
         s.opts.ignore_crlf |= self.ignore_crlf;
     }
+    const STARTUP_TYPES: [Option<Kind>; 7] = [
+        None,
+        Some(Kind::Dir),
+        Some(Kind::Sync),
+        Some(Kind::Diff),
+        Some(Kind::Csv),
+        Some(Kind::Image),
+        Some(Kind::Hex),
+    ];
+
+    pub(super) fn initial_tabs(&self, args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
+        let mut specs = initial(args)?;
+        if args.workspace.is_some() {
+            return Ok(specs);
+        }
+        if specs.is_empty() {
+            if let Some(path) = self.startup_workspace.as_deref() {
+                return load_workspace(path);
+            }
+            if let Some(kind) = self
+                .startup
+                .filter(|k| Self::STARTUP_TYPES.contains(&Some(*k)))
+            {
+                specs.push(Spec {
+                    kind,
+                    ..Default::default()
+                });
+            }
+        }
+        for spec in &mut specs {
+            self.apply_defaults(spec);
+        }
+        Ok(specs)
+    }
+
+    pub(super) fn has_startup_workspace(&self) -> bool {
+        self.startup_workspace.is_some()
+    }
+
     pub fn dimensions(&self) -> Size<Pixels> {
         let [w, h] = self.window_size.unwrap_or([1320., 830.]);
         size(px(w.clamp(700., 2600.)), px(h.clamp(480., 1800.)))
@@ -175,179 +235,79 @@ impl Settings {
     }
 
     pub(super) fn open(w: &mut Window, cx: &mut App) {
-        if w.has_active_dialog(cx) {
+        let state = cx.default_global::<PanelState>();
+        if state.opening {
             return;
         }
-        w.open_dialog(cx, |dialog, w, cx| {
-            let settings = cx.global::<Settings>();
-            let narrow = w.viewport_size().width < px(610.);
-            let languages = Lang::ALL.chunks(if narrow { 2 } else { 5 }).map(|row| {
-                div()
-                    .flex()
-                    .gap_2()
-                    .children(row.iter().copied().map(|lang| {
-                        let selected = crate::i18n::current() == lang;
-                        option_button(lang.code(), lang.native_name(), selected, cx)
-                            .when(selected, |b| b.icon(icon("check").size(px(14.))))
-                            .label(lang.native_name())
-                            .on_click(move |_, w, cx| {
-                                Self::change(w, cx, |s| s.lang = lang.code().into())
-                            })
-                    }))
-            });
-            let themes = [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")].map(
-                |(mode, label)| {
-                    let selected = settings.theme_mode() == mode;
-                    let label = tr(label);
-                    option_button(mode, label, selected, cx)
-                        .h(px(82.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .gap_1()
-                                .items_center()
-                                .child(preview(mode))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(label)
-                                        .when(selected, |d| d.child(icon("check").size(px(14.)))),
-                                ),
-                        )
-                        .on_click(move |_, w, cx| Self::change(w, cx, |s| s.theme = mode.into()))
-                },
+        if let Some(handle) = state.window {
+            if handle == w.window_handle()
+                || handle.update(cx, |_, w, _| w.activate_window()).is_ok()
+            {
+                return;
+            }
+        }
+        cx.default_global::<PanelState>().opening = true;
+        let mut bounds = Bounds::centered_at(w.bounds().center(), size(px(760.), px(530.)));
+        if let Some(screen) = w.display(cx) {
+            let visible = screen.visible_bounds();
+            bounds.size = bounds.size.min(&visible.size);
+            bounds.origin = bounds.origin.clamp(
+                &visible.origin,
+                &(visible.bottom_right() - point(bounds.size.width, bounds.size.height)),
             );
-            let rules = [
-                ("忽略空白", settings.ignore_whitespace),
-                ("忽略行尾空白", settings.ignore_trailing),
-                ("忽略大小写", settings.ignore_case),
-                ("忽略 CRLF 差异", settings.ignore_crlf),
-            ];
-            let body = div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .text_size(px(13.))
-                .gap_2()
-                .child(section("主题"))
-                .child(div().flex().gap_3().children(themes))
-                .child(section("语言").mt_2())
-                .children(languages)
-                .child(section("新会话的比较规则").mt_2())
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .children(rules.into_iter().enumerate().map(|(i, (label, on))| {
-                            div()
-                                .w(relative(if narrow { 1. } else { 0.5 }))
-                                .py_1()
-                                .child(
-                                    Checkbox::new(("default-rule", i))
-                                        .small()
-                                        .checked(on)
-                                        .label(tr(label))
-                                        .on_change(move |&value, w, cx| {
-                                            Self::change(w, cx, |s| match i {
-                                                0 => s.ignore_whitespace = value,
-                                                1 => s.ignore_trailing = value,
-                                                2 => s.ignore_case = value,
-                                                _ => s.ignore_crlf = value,
-                                            })
-                                        }),
-                                )
-                        })),
-                );
-            dialog
-                .centered()
-                .width(px(648.))
-                .title(tr("偏好设置"))
-                .child(body)
-                .footer(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .pt_3()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .children(["导入…", "导出…", "恢复默认…"].into_iter().enumerate().map(
-                            |(i, label)| {
-                                Button::new(("settings-file", i))
-                                    .ghost()
-                                    .small()
-                                    .label(tr(label))
-                                    .on_click(move |_, w, cx| Self::settings_file(i, w, cx))
-                            },
-                        ))
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("done")
-                                .primary()
-                                .small()
-                                .px_4()
-                                .label(tr("关闭"))
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        ),
-                )
-        });
+        }
+        let task = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(620.), px(390.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(tr("偏好设置").into()),
+                    ..Default::default()
+                }),
+                is_minimizable: false,
+                ..Default::default()
+            },
+            cx,
+            |w, cx| {
+                cx.default_global::<PanelState>().window = Some(w.window_handle());
+                cx.new(|cx| Panel::new(w, cx))
+            },
+        );
+        cx.spawn(async move |cx| {
+            let result = task.await;
+            cx.update(|cx| cx.default_global::<PanelState>().opening = false);
+            if let Err(e) = result {
+                eprintln!("bcr: {e}");
+            }
+        })
+        .detach();
     }
 
     fn change(w: &mut Window, cx: &mut App, edit: impl FnOnce(&mut Settings)) {
         let mut settings = cx.global::<Settings>().clone();
         edit(&mut settings);
         if let Err(e) = settings.save() {
-            error(e);
+            drop(w.prompt(
+                PromptLevel::Critical,
+                &e.to_string(),
+                None,
+                &[tr("关闭")],
+                cx,
+            ));
             return;
         }
-        let lang = Lang::parse(&settings.lang).unwrap_or(cx.global::<StartupLanguage>().0);
+        let lang = Lang::parse(&settings.lang).unwrap_or_else(|| {
+            cx.try_global::<StartupLanguage>()
+                .map_or_else(crate::i18n::current, |l| l.0)
+        });
         if lang != crate::i18n::current() {
             crate::i18n::set_lang(lang);
-            set_native_menus(cx);
         }
         if settings.theme_mode() != cx.global::<Settings>().theme_mode() {
             settings.apply_theme(w, cx);
         }
         cx.set_global(settings);
         cx.refresh_windows();
-    }
-
-    fn settings_file(op: usize, w: &mut Window, cx: &mut App) {
-        let d = rfd::FileDialog::new().add_filter("TOML", &["toml"]);
-        match op {
-            0 => {
-                if let Some(p) = d.pick_file() {
-                    let result = std::fs::read_to_string(p)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|s| Ok(toml::from_str::<Settings>(&s)?));
-                    match result {
-                        Ok(import) => Self::change(w, cx, |s| *s = import),
-                        Err(e) => error(e),
-                    }
-                }
-            }
-            1 => {
-                if let Some(p) = d.set_file_name("bcr-settings.toml").save_file() {
-                    let s = cx.try_global::<Settings>().cloned().unwrap_or_default();
-                    if let Err(e) = toml::to_string_pretty(&s)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|s| Ok(std::fs::write(p, s)?))
-                    {
-                        error(e)
-                    }
-                }
-            }
-            _ => {
-                if confirm(tr("恢复默认设置")) {
-                    Self::change(w, cx, |s| *s = Settings::default())
-                }
-            }
-        }
     }
 }
 
@@ -368,5 +328,671 @@ impl Desktop {
             .ghost()
             .small()
             .on_click(|_, w, cx| Settings::open(w, cx))
+    }
+}
+
+#[derive(Default)]
+struct PanelState {
+    opening: bool,
+    window: Option<AnyWindowHandle>,
+    last: Category,
+}
+impl Global for PanelState {}
+
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    Startup,
+    Tabs,
+    Appearance,
+    Editor,
+    Navigation,
+    Rules,
+    Files,
+    Config,
+}
+
+type Toggle = (&'static str, fn(&mut Settings) -> &mut bool, bool);
+
+impl Category {
+    const ALL: [Self; 8] = [
+        Self::Startup,
+        Self::Tabs,
+        Self::Appearance,
+        Self::Editor,
+        Self::Navigation,
+        Self::Rules,
+        Self::Files,
+        Self::Config,
+    ];
+
+    fn info(self) -> (&'static str, &'static str, u32) {
+        match self {
+            Self::Startup => ("启动", "power", 0x269383),
+            Self::Tabs => ("标签页", "panels-top-left", 0xcd8322),
+            Self::Appearance => ("外观", "palette", 0xc46a36),
+            Self::Editor => ("文本编辑", "file-pen-line", 0x3986d8),
+            Self::Navigation => ("下一差异", "circle-arrow-down", 0x3888ce),
+            Self::Rules => ("比较规则", "list-filter", 0x318e79),
+            Self::Files => ("文件操作", "folder-open", 0xc3852f),
+            Self::Config => ("配置管理", "settings", 0x808797),
+        }
+    }
+
+    fn toggles(self) -> &'static [Toggle] {
+        match self {
+            Self::Tabs => &[
+                (
+                    "在活动标签页旁打开新标签页",
+                    |s| &mut s.adjacent_tabs,
+                    false,
+                ),
+                ("在新窗口打开子会话", |s| &mut s.child_window, false),
+                ("关闭最后一个标签页时关闭窗口", |s| &mut s.close_last, false),
+            ],
+            Self::Editor => &[
+                ("行号", |s| &mut s.hide_numbers, true),
+                ("自动换行", |s| &mut s.wrap_text, false),
+                ("显示空白符", |s| &mut s.show_spaces, false),
+                ("语法高亮", |s| &mut s.plain_text, true),
+                ("上下布局", |s| &mut s.stacked, false),
+            ],
+            Self::Navigation => &[
+                ("打开文件时定位到首个差异", |s| &mut s.first_diff, false),
+                (
+                    "复制差异块后跳到下一差异",
+                    |s| &mut s.advance_after_copy,
+                    false,
+                ),
+                ("到达末尾后循环查找差异", |s| &mut s.stop_at_end, true),
+            ],
+            Self::Rules => &[
+                ("忽略空白", |s| &mut s.ignore_whitespace, false),
+                ("忽略行尾空白", |s| &mut s.ignore_trailing, false),
+                ("忽略大小写", |s| &mut s.ignore_case, false),
+                ("忽略 CRLF 差异", |s| &mut s.ignore_crlf, false),
+                ("比较内容", |s| &mut s.quick_compare, true),
+                ("检测移动和重命名", |s| &mut s.detect_moves, false),
+            ],
+            _ => &[],
+        }
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let extra: &[&str] = match self {
+            Self::Startup => &[
+                "主页",
+                "打开工作空间…",
+                "新建会话",
+                "文件夹比较",
+                "文本比较",
+                "文件夹同步",
+                "表格比较",
+                "图片比较",
+                "十六进制比较",
+            ],
+            Self::Appearance => &["主题", "语言", "浅色", "深色", "跟随系统"],
+            Self::Navigation => &["上下文", "上下文行数"],
+            Self::Rules => &["文本比较", "文件夹比较", "新会话的比较规则"],
+            Self::Files => &[
+                "编码",
+                "大小上限",
+                "自动检测",
+                "UTF-8",
+                "UTF-16LE",
+                "UTF-16BE",
+                "UTF-32LE",
+                "UTF-32BE",
+                "GBK",
+                "Big5",
+                "Shift_JIS",
+            ],
+            Self::Config => &["导入…", "导出…", "恢复默认…", "TOML"],
+            _ => &[],
+        };
+        let contains = |s: &str| s.to_lowercase().contains(query);
+        std::iter::once(self.info().0)
+            .chain(extra.iter().copied())
+            .chain(self.toggles().iter().map(|t| t.0))
+            .any(|s| contains(s) || contains(tr(s)))
+            || (self == Self::Appearance && Lang::ALL.iter().any(|l| contains(l.native_name())))
+    }
+}
+
+struct Panel {
+    search: Entity<InputState>,
+    focus: FocusHandle,
+    category: Category,
+    lang: Lang,
+    choosing: bool,
+    message: String,
+}
+
+impl Panel {
+    fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索")));
+        search.update(cx, |s, cx| s.focus(w, cx));
+        cx.observe_window_activation(w, |_, _, cx| cx.notify())
+            .detach();
+        cx.subscribe(&search, |this: &mut Self, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                let list = this.categories(cx);
+                if let Some(&first) = list.first().filter(|_| !list.contains(&this.category)) {
+                    this.select(first, cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            search,
+            focus: cx.focus_handle(),
+            category: cx.default_global::<PanelState>().last,
+            lang: crate::i18n::current(),
+            choosing: false,
+            message: String::new(),
+        }
+    }
+
+    fn categories(&self, cx: &App) -> Vec<Category> {
+        let q = self.search.read(cx).value().trim().to_lowercase();
+        Category::ALL
+            .into_iter()
+            .filter(|c| q.is_empty() || c.matches(&q))
+            .collect()
+    }
+
+    fn select(&mut self, category: Category, cx: &mut Context<Self>) {
+        self.category = category;
+        cx.default_global::<PanelState>().last = category;
+        self.message.clear();
+        cx.notify();
+    }
+
+    fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let cmd = k.modifiers.platform || k.modifiers.control;
+        match k.key.as_str() {
+            "escape" if !self.search.read(cx).value().is_empty() => {
+                self.search.update(cx, |s, cx| s.set_value("", w, cx));
+                cx.notify()
+            }
+            "escape" => w.remove_window(),
+            "w" if cmd => w.remove_window(),
+            "f" | "," if cmd => self.search.update(cx, |s, cx| s.focus(w, cx)),
+            "down" | "up" => {
+                let list = self.categories(cx);
+                if let Some(i) = list.iter().position(|&c| c == self.category) {
+                    let i = if k.key == "up" {
+                        i.saturating_sub(1)
+                    } else {
+                        (i + 1).min(list.len() - 1)
+                    };
+                    self.select(list[i], cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        w.prevent_default();
+    }
+
+    fn appearance(settings: &Settings, narrow: bool, cx: &App) -> Div {
+        let themes =
+            [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")].map(|(mode, label)| {
+                let selected = settings.theme_mode() == mode;
+                let label = tr(label);
+                option_button(mode, label, selected, cx)
+                    .h(px(82.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(preview(mode))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(label)
+                                    .when(selected, |d| d.child(icon("check").size(px(14.)))),
+                            ),
+                    )
+                    .on_click(move |_, w, cx| Settings::change(w, cx, |s| s.theme = mode.into()))
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section("主题"))
+            .child(div().flex().gap_2().children(themes))
+            .child(section("语言").mt_3())
+            .children(Lang::ALL.chunks(if narrow { 2 } else { 5 }).map(|row| {
+                div()
+                    .flex()
+                    .gap_1()
+                    .children(row.iter().copied().map(|lang| {
+                        let selected = crate::i18n::current() == lang;
+                        option_button(lang.code(), lang.native_name(), selected, cx)
+                            .label(lang.native_name())
+                            .on_click(move |_, w, cx| {
+                                Settings::change(w, cx, |s| s.lang = lang.code().into())
+                            })
+                    }))
+            }))
+    }
+
+    fn content(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let mut settings = cx.global::<Settings>().clone();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_3()
+            .child(section(self.category.info().0).text_size(px(17.)).mb_1());
+        if matches!(self.category, Category::Rules | Category::Editor) {
+            body = body.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr("仅用于新会话")),
+            );
+        }
+        for (i, &(label, field, inverted)) in self.category.toggles().iter().enumerate() {
+            if self.category == Category::Rules && (i == 0 || i == 4) {
+                body = body.child(
+                    section(if i == 0 {
+                        "文本比较"
+                    } else {
+                        "文件夹比较"
+                    })
+                    .mt_1(),
+                );
+            }
+            body = body.child(
+                Checkbox::new(("preference", i))
+                    .checked(*field(&mut settings) ^ inverted)
+                    .label(tr(label))
+                    .on_change(move |&value, w, cx| {
+                        Settings::change(w, cx, |s| *field(s) = value ^ inverted)
+                    }),
+            );
+        }
+        match self.category {
+            Category::Startup => {
+                let workspace = settings.startup_workspace.as_deref();
+                body.child(section("新建会话"))
+                    .children(
+                        Settings::STARTUP_TYPES
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, kind)| {
+                                let label = kind.map_or(tr("主页"), |k| k.info().0);
+                                Radio::new(("startup", i))
+                                    .label(label)
+                                    .checked(workspace.is_none() && settings.startup == kind)
+                                    .on_change(move |_, w, cx| {
+                                        Settings::change(w, cx, |s| {
+                                            s.startup = kind;
+                                            s.startup_workspace = None;
+                                        })
+                                    })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Radio::new("use-workspace")
+                                    .checked(workspace.is_some())
+                                    .label(tr("打开工作空间…"))
+                                    .on_change(
+                                        cx.listener(|p, _, w, cx| p.choose_workspace(w, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("browse-workspace")
+                                    .small()
+                                    .icon(icon("folder-open"))
+                                    .accessibility_label(tr("打开工作空间…"))
+                                    .on_click(cx.listener(|p, _, w, cx| p.choose_workspace(w, cx))),
+                            ),
+                    )
+                    .when_some(workspace, |d, path| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(path.to_owned()),
+                        )
+                    })
+                    .child(self.message.clone())
+            }
+            Category::Appearance => body.child(Self::appearance(
+                &settings,
+                w.viewport_size().width < px(740.),
+                cx,
+            )),
+            Category::Navigation => {
+                body.child(section("上下文行数").mt_4())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children([1, 2, 3, 5, 10].into_iter().map(|n| {
+                                let label = match n {
+                                    1 => "1",
+                                    2 => "2",
+                                    3 => "3",
+                                    5 => "5",
+                                    _ => "10",
+                                };
+                                option_button(
+                                    ("context-lines", n),
+                                    label,
+                                    settings.context_lines.unwrap_or(3) == n,
+                                    cx,
+                                )
+                                .label(label)
+                                .on_click(move |_, w, cx| {
+                                    Settings::change(w, cx, |s| s.context_lines = Some(n))
+                                })
+                            })),
+                    )
+            }
+            Category::Files => {
+                let encodings = [
+                    "",
+                    "UTF-8",
+                    "UTF-16LE",
+                    "UTF-16BE",
+                    "UTF-32LE",
+                    "UTF-32BE",
+                    "GBK",
+                    "Big5",
+                    "Shift_JIS",
+                ];
+                body.child(section("编码"))
+                    .children(encodings.chunks(3).map(|row| {
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children(row.iter().copied().map(|enc| {
+                                let label = if enc.is_empty() {
+                                    tr("自动检测")
+                                } else {
+                                    enc
+                                };
+                                option_button(
+                                    label,
+                                    label,
+                                    settings.encoding.eq_ignore_ascii_case(enc),
+                                    cx,
+                                )
+                                .label(label)
+                                .on_click(move |_, w, cx| {
+                                    Settings::change(w, cx, |s| s.encoding = enc.into())
+                                })
+                            }))
+                    }))
+                    .child(section("大小上限").mt_3())
+                    .child(
+                        div().flex().gap_1().children(
+                            [
+                                (16, "16"),
+                                (64, "64"),
+                                (128, "128"),
+                                (256, "256"),
+                                (512, "512"),
+                                (0, "∞"),
+                            ]
+                            .map(|(n, label)| {
+                                option_button(
+                                    label,
+                                    label,
+                                    settings.max_size.unwrap_or(256) == n,
+                                    cx,
+                                )
+                                .label(label)
+                                .on_click(move |_, w, cx| {
+                                    Settings::change(w, cx, |s| s.max_size = Some(n))
+                                })
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr("重启后生效，命令行参数优先")),
+                    )
+            }
+            Category::Config => {
+                body.child(section("TOML"))
+                    .child(div().flex().gap_2().flex_wrap().children(
+                        ["导入…", "导出…", "恢复默认…"].into_iter().enumerate().map(
+                            |(i, label)| {
+                                Button::new(("settings-file", i))
+                                    .small()
+                                    .label(tr(label))
+                                    .on_click(cx.listener(move |p, _, w, cx| p.config(i, w, cx)))
+                            },
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Settings::path().display().to_string()),
+                    )
+                    .child(self.message.clone())
+            }
+            _ => body,
+        }
+    }
+
+    fn choose_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        self.message.clear();
+        let prompt = pick(false, tr("打开工作空间…"), cx);
+        cx.spawn_in(w, async move |this, cx| {
+            let path = prompt.await;
+            let _ = this.update_in(cx, |p, w, cx| {
+                p.choosing = false;
+                if let Some(path) = path {
+                    match load_workspace(&path) {
+                        Ok(_) => Settings::change(w, cx, |s| {
+                            s.startup = None;
+                            s.startup_workspace = Some(path);
+                        }),
+                        Err(e) => p.message = e.to_string(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn config(&mut self, op: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        self.message.clear();
+        let task = match op {
+            0 => {
+                let file = pick(false, tr("导入…"), cx);
+                cx.spawn(async move |_, _| {
+                    let Some(path) = file.await else {
+                        return Ok(None);
+                    };
+                    Ok(Some(toml::from_str::<Settings>(&std::fs::read_to_string(
+                        path,
+                    )?)?))
+                })
+            }
+            1 => {
+                let path = Settings::path();
+                let output = cx.prompt_for_new_path(
+                    path.parent().unwrap_or(Path::new(".")),
+                    Some("bcr-settings.toml"),
+                );
+                let settings = cx.global::<Settings>().clone();
+                cx.spawn(async move |_, _| {
+                    if let Some(path) = output.await?? {
+                        std::fs::write(path, toml::to_string_pretty(&settings)?)?;
+                    }
+                    Ok(None)
+                })
+            }
+            _ => {
+                let answer = w.prompt(
+                    PromptLevel::Warning,
+                    tr("恢复默认设置"),
+                    None,
+                    &[tr("取消"), tr("恢复默认…")],
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    Ok((answer.await.ok() == Some(1)).then(Settings::default))
+                })
+            }
+        };
+        cx.spawn_in(w, async move |this, cx| {
+            let result: anyhow::Result<Option<Settings>> = task.await;
+            let _ = this.update_in(cx, |p, w, cx| {
+                p.choosing = false;
+                match result {
+                    Ok(Some(value)) => Settings::change(w, cx, |s| *s = value),
+                    Ok(None) => {}
+                    Err(e) => p.message = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lang != crate::i18n::current() {
+            self.lang = crate::i18n::current();
+            self.search.update(cx, |s, cx| {
+                s.set_placeholder(tr("搜索"), w, cx);
+                s.set_value("", w, cx);
+            });
+            w.set_window_title(tr("偏好设置"));
+        }
+        if cfg!(target_os = "macos") && w.is_window_active() {
+            edit_menu::sync_native(
+                edit_menu::items(None, |cmd| edit_menu::input_action(cmd).is_some()),
+                cx,
+            );
+        }
+        let categories = self.categories(cx);
+        let t = cx.theme();
+        let sidebar = if t.is_dark() {
+            t.secondary
+        } else {
+            rgb(0xe5e9ed).into()
+        };
+        let selected = if t.is_dark() {
+            rgb(0x424c5a)
+        } else {
+            rgb(0xcdd4db)
+        };
+
+        div()
+            .id("preferences")
+            .size_full()
+            .flex()
+            .text_size(px(13.))
+            .bg(chrome(cx))
+            .text_color(t.foreground)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::keys))
+            .on_action(cx.listener(|_, _: &CloseTab, w, _| w.remove_window()))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
+                windows::open_desktop(vec![], cx).detach_and_log_err(cx)
+            }))
+            .on_action(
+                cx.listener(|p, _: &Preferences, w, cx| {
+                    p.search.update(cx, |s, cx| s.focus(w, cx))
+                }),
+            )
+            .on_action(
+                cx.listener(|p, _: &FindInPage, w, cx| p.search.update(cx, |s, cx| s.focus(w, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(212.))
+                    .flex_shrink_0()
+                    .bg(sidebar)
+                    .border_r_1()
+                    .border_color(t.border)
+                    .child(
+                        div().p_2().child(
+                            Input::new(&self.search)
+                                .small()
+                                .prefix(icon("search").size(px(14.)))
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("category-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pt_1()
+                            .children(categories.iter().map(|&category| {
+                                let (name, glyph, color) = category.info();
+                                div()
+                                    .id(glyph)
+                                    .test_support()
+                                    .flex()
+                                    .gap_2()
+                                    .px_3()
+                                    .items_center()
+                                    .h(px(33.))
+                                    .cursor_pointer()
+                                    .when(category == self.category, |d| d.bg(selected))
+                                    .when(category != self.category, |d| {
+                                        d.hover(|d| d.bg(selected.opacity(0.5)))
+                                    })
+                                    .child(icon(glyph).size(px(19.)).text_color(rgb(color)))
+                                    .child(div().text_size(px(14.)).truncate().child(tr(name)))
+                                    .on_click(
+                                        cx.listener(move |p, _, _, cx| p.select(category, cx)),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("settings-content", self.category as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .child(if categories.is_empty() {
+                        section("没有匹配的项目")
+                    } else {
+                        self.content(w, cx)
+                    }),
+            )
     }
 }

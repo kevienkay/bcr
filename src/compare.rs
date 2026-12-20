@@ -315,6 +315,31 @@ pub fn compare_vfs_attrs_is(
     compare_version: bool,
     ignore_structure: bool,
 ) -> io::Result<CompareResult> {
+    compare_vfs_with_cache(
+        left,
+        right,
+        filter,
+        compare_content,
+        enable_moves,
+        compare_attrs,
+        compare_version,
+        ignore_structure,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compare_vfs_with_cache(
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    filter: &Filter,
+    compare_content: bool,
+    enable_moves: bool,
+    compare_attrs: bool,
+    compare_version: bool,
+    ignore_structure: bool,
+    read_cache: bool,
+) -> io::Result<CompareResult> {
     let left_map = left.scan(filter)?;
     let right_map = right.scan(filter)?;
 
@@ -341,7 +366,7 @@ pub fn compare_vfs_attrs_is(
     let right_snap = cache_key
         .as_ref()
         .map(|_| crate::cache::snapshot_of(&right_map));
-    if let (Some(k), Some(ls), Some(rs)) = (&cache_key, &left_snap, &right_snap) {
+    if let (true, Some(k), Some(ls), Some(rs)) = (read_cache, &cache_key, &left_snap, &right_snap) {
         if let Some(cached) = crate::cache::lookup(k, ls, rs) {
             return Ok(cached);
         }

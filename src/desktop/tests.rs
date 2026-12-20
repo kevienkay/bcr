@@ -544,7 +544,8 @@ fn manual_anchors_force_alignment_without_changing_text() {
     ]
     .map(str::to_owned);
     let result =
-        engine::compare_aligned([l.clone(), r.clone()], &Default::default(), &[[2, 3]]).unwrap();
+        engine::compare_aligned([l.clone(), r.clone()], &Default::default(), &[[2, 3]], &[])
+            .unwrap();
     assert_eq!(result.text, [l, r]);
     assert!(result
         .pairs
@@ -917,7 +918,7 @@ fn gutter_copies_only_clicked_block_and_undo_restores_target(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn settings_grid_opens_once_and_escape_returns_to_the_session(cx: &mut TestAppContext) {
+fn settings_window_opens_once_searches_and_remembers_category(cx: &mut TestAppContext) {
     use super::{settings::Settings, Desktop};
     use gpui_kit::component::WindowExt;
     cx.update(|cx| {
@@ -935,20 +936,72 @@ fn settings_grid_opens_once_and_escape_returns_to_the_session(cx: &mut TestAppCo
     })
     .unwrap();
     settle(cx, handle);
-    cx.update_window(handle.into(), |_, w, cx| {
-        assert!(w.has_active_dialog(cx));
+    cx.update_window(handle.into(), |_, w, cx| assert!(!w.has_active_dialog(cx)))
+        .unwrap();
+    assert_eq!(cx.windows().len(), 2);
+    let prefs = cx
+        .windows()
+        .into_iter()
+        .find(|h| *h != handle.into())
+        .unwrap()
+        .downcast::<Root>()
+        .unwrap();
+    settle(cx, prefs);
+    cx.update_window(prefs.into(), |_, w, cx| {
+        w.click("palette", cx);
+    })
+    .unwrap();
+    settle(cx, prefs);
+    cx.update_window(prefs.into(), |_, w, cx| {
         let bounds = |id: &'static str| w.find(id).bounds();
+        assert!(bounds("palette").right() < bounds("light").left());
         assert_eq!(bounds("light").top(), bounds("dark").top());
         assert!(bounds("light").left() < bounds("dark").left());
         assert_eq!(bounds("zh").top(), bounds("ko").top());
         assert!(bounds("zh").top() < bounds("es").top());
         assert_eq!(bounds("zh").left(), bounds("es").left());
+        w.press("down", cx);
+    })
+    .unwrap();
+    settle(cx, prefs);
+    cx.update_window(prefs.into(), |_, w, cx| {
+        w.press("up", cx);
         w.press("escape", cx);
     })
     .unwrap();
-    settle(cx, handle);
-    cx.update_window(handle.into(), |_, w, cx| assert!(!w.has_active_dialog(cx)))
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), vec![handle.into()]);
+    cx.update_window(handle.into(), |_, w, cx| Settings::open(w, cx))
         .unwrap();
+    cx.run_until_parked();
+    let again = cx
+        .windows()
+        .into_iter()
+        .find(|h| *h != handle.into())
+        .unwrap()
+        .downcast::<Root>()
+        .unwrap();
+    settle(cx, again);
+    cx.update_window(again.into(), |_, w, cx| {
+        assert!(w.find("light").bounds().size.width > px(40.));
+        w.input("CRLF", cx);
+    })
+    .unwrap();
+    settle(cx, again);
+    cx.update_window(again.into(), |_, w, cx| {
+        assert!(w.find("list-filter").bounds().size.width > px(40.));
+        assert!(w.find(("preference", 3usize)).bounds().size.width > px(10.));
+        w.press("escape", cx);
+    })
+    .unwrap();
+    settle(cx, again);
+    cx.update_window(again.into(), |_, w, cx| {
+        assert!(w.find("palette").bounds().size.width > px(40.));
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
 }
 
 #[gpui_kit::test]
@@ -1018,4 +1071,577 @@ fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestApp
         assert!(!d.choosing);
         assert_eq!(d.tabs.len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn copy_navigation_respects_boundaries_and_waits_for_the_new_model(cx: &mut TestAppContext) {
+    use super::settings::Settings;
+    cx.update(|cx| {
+        cx.set_global(
+            toml::from_str::<Settings>(
+                "first_diff=true\nadvance_after_copy=true\nstop_at_end=true\ncontext_lines=1",
+            )
+            .unwrap(),
+        )
+    });
+    let (handle, page) = open_spec(
+        cx,
+        Spec {
+            initial_text: Some([
+                "a\nL\nb\nc\nd\nL2\ne\n".into(),
+                "a\nR\nb\nc\nd\nR2\ne\n".into(),
+            ]),
+            ..Default::default()
+        },
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(page.read(cx).current, Some(0));
+        w.press("shift-f7", cx);
+        assert_eq!(page.read(cx).current, Some(0));
+        w.click("context", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("row", 1usize), cx);
+        assert_eq!(page.read(cx).current, Some(0));
+        w.click("to-right", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        let p = page.read(cx);
+        assert_eq!(p.model.as_ref().unwrap().changes.len(), 1);
+        assert_eq!(p.current, Some(0));
+        assert_eq!(p.model.as_ref().unwrap().changes[0].row, 5);
+        assert!(p.dirty());
+        w.press("f7", cx);
+        assert_eq!(page.read(cx).current, Some(0));
+        w.click("to-right", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        let p = page.read(cx);
+        assert_eq!(p.current, None);
+        assert!(p.model.as_ref().unwrap().changes.is_empty());
+        let editor = p.editors[1].clone();
+        assert_eq!(editor.read(cx).value().as_ref(), "a\nL\nb\nc\nd\nL2\ne\n");
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            cx,
+        );
+        assert_eq!(editor.read(cx).value().as_ref(), "a\nL\nb\nc\nd\nR2\ne\n");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn session_rule_recompares_unsaved_text_without_changing_defaults(cx: &mut TestAppContext) {
+    use super::settings::Settings;
+    cx.update(|cx| cx.set_global(Settings::default()));
+    let (handle, page) = open_spec(
+        cx,
+        Spec {
+            initial_text: Some(["Alpha\n".into(), "alpha\n".into()]),
+            ..Default::default()
+        },
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        let editor = page.read(cx).editors[1].clone();
+        editor.update(cx, |s, cx| s.focus(w, cx));
+        w.render_frame(cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        w.input("ALPHA\n", cx);
+        w.click("rules", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click(("session-rule", 2usize), cx)
+    })
+    .unwrap();
+    settle(cx, handle);
+    page.read_with(cx, |p, cx| {
+        assert!(p.spec.opts.ignore_case);
+        assert_eq!(p.editors[1].read(cx).value().as_ref(), "ALPHA\n");
+        assert!(p.dirty());
+        assert!(p.model.as_ref().unwrap().changes.is_empty());
+        let mut fresh = Spec::default();
+        cx.global::<Settings>().apply_defaults(&mut fresh);
+        assert!(!fresh.opts.ignore_case);
+    });
+}
+
+#[gpui_kit::test]
+fn adjacent_tabs_keep_the_same_editor_when_reordered(cx: &mut TestAppContext) {
+    use super::{settings::Settings, Desktop, Kind};
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(toml::from_str::<Settings>("adjacent_tabs=true").unwrap());
+    });
+    let handle = cx.open_window(size(px(980.), px(660.)), |w, cx| {
+        let desktop = cx.new(|cx| {
+            Desktop::new(
+                vec![
+                    Spec::default(),
+                    Spec {
+                        kind: Kind::Dir,
+                        ..Default::default()
+                    },
+                ],
+                w,
+                cx,
+            )
+        });
+        Root::new(desktop, w, cx)
+    });
+    settle(cx, handle);
+    cx.update_window(handle.into(), |root, w, cx| {
+        let desktop = root
+            .downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Desktop>()
+            .unwrap();
+        desktop.update(cx, |d, cx| {
+            let first = d.tabs[0].clone();
+            d.select(None, w, cx);
+            d.cycle_tab(true, w, cx);
+            assert_eq!(d.active, Some(0));
+            d.choose(Kind::Hex, w, cx);
+            assert_eq!(d.active, Some(1));
+            assert_eq!(d.tabs[2].read(cx).spec.kind, Kind::Dir);
+            d.reorder(&first, 2, w, cx);
+            assert_eq!(d.tabs[2], first);
+            assert_eq!(d.active, Some(2));
+            d.close_others(2, w, cx);
+            assert_eq!(d.tabs, [first]);
+            assert_eq!(d.active, Some(0));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn repeat_search_shortcuts_follow_matches_instead_of_differences(cx: &mut TestAppContext) {
+    let (handle, page) = open_spec(
+        cx,
+        Spec {
+            initial_text: Some(["one two one".into(), "other".into()]),
+            ..Default::default()
+        },
+    );
+    cx.update_window(handle.into(), |_, w, cx| w.click("find", cx))
+        .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.input("one", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        let editor = page.read(cx).editors[0].clone();
+        assert_eq!(editor.read(cx).selected_range(), 0..3);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-g"
+            } else {
+                "ctrl-g"
+            },
+            cx,
+        );
+        assert_eq!(editor.read(cx).selected_range(), 8..11);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-g"
+            } else {
+                "ctrl-shift-g"
+            },
+            cx,
+        );
+        assert_eq!(editor.read(cx).selected_range(), 0..3);
+    })
+    .unwrap();
+}
+
+#[test]
+fn startup_workspace_retains_its_rules_and_explicit_paths_take_priority() {
+    use super::{settings::Settings, GuiArgs, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("startup.toml");
+    std::fs::write(
+        &path,
+        "[[tabs]]\nkind='dir'\nleft='a'\nright='b'\ncompare_content=true",
+    )
+    .unwrap();
+    let settings: Settings = toml::from_str(&format!(
+        "startup_workspace='{}'\nignore_case=true\nquick_compare=true\nlegacy_field=42",
+        path.display()
+    ))
+    .unwrap();
+    let tabs = settings.initial_tabs(&GuiArgs::default()).unwrap();
+    assert_eq!(tabs[0].kind, Kind::Dir);
+    assert_eq!(tabs[0].compare_content, Some(true));
+    assert!(!tabs[0].opts.ignore_case);
+    let args = GuiArgs {
+        left: Some("file.txt".into()),
+        right: Some("file2.txt".into()),
+        ..Default::default()
+    };
+    let tabs = settings.initial_tabs(&args).unwrap();
+    assert_eq!(tabs[0].kind, Kind::Diff);
+    assert!(tabs[0].opts.ignore_case);
+    assert!(toml::to_string(&settings)
+        .unwrap()
+        .contains("legacy_field = 42"));
+    let settings: Settings =
+        toml::from_str("startup='dir'\nquick_compare=true\ndetect_moves=true").unwrap();
+    let tabs = settings.initial_tabs(&GuiArgs::default()).unwrap();
+    assert_eq!(tabs[0].compare_content, Some(false));
+    assert_eq!(tabs[0].detect_moves, Some(true));
+}
+
+#[gpui_kit::test]
+fn edit_menu_copies_selected_lines_and_converts_line_endings_undoably(cx: &mut TestAppContext) {
+    use super::edit_menu::{self, Command};
+    let (window, page) = open_spec(
+        cx,
+        Spec {
+            initial_text: Some(["a\néxtra\nb\n".into(), "a\nb\n".into()]),
+            ..Default::default()
+        },
+    );
+    cx.update(edit_menu::shortcuts);
+    let [left, right] = page.read_with(cx, |p, _| p.editors.clone());
+    cx.update_window(window.into(), |_, w, cx| {
+        left.update(cx, |s, cx| {
+            s.focus(w, cx);
+            s.set_selected_range(2..8, cx);
+        });
+        w.render_frame(cx);
+        assert!(page.read(cx).edit_enabled(Command::CopyLine(1), w, cx));
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-right"
+            } else {
+                "ctrl-alt-right"
+            },
+            cx,
+        );
+        assert_eq!(right.read(cx).value().as_ref(), "a\néxtra\nb\n");
+    })
+    .unwrap();
+    settle(cx, window);
+    cx.update_window(window.into(),|_,w,cx|{
+        page.update(cx,|p,cx|p.run_edit(Command::Convert(crate::textops::ConvertMode::ToCr),w,cx));
+        assert_eq!(right.read(cx).value().as_ref(),"a\réxtra\rb\r");
+        w.render_frame(cx);
+        w.press(if cfg!(target_os="macos"){"cmd-z"}else{"ctrl-z"},cx);
+        assert_eq!(right.read(cx).value().as_ref(),"a\néxtra\nb\n");
+        let entries=edit_menu::items(Some(super::Kind::Diff),|c|page.read(cx).edit_enabled(c,w,cx));
+        assert!(entries.iter().any(|item|matches!(item,edit_menu::Item::Group(_,children) if children.iter().any(|item|matches!(item,edit_menu::Item::Group(..))))));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn edit_menu_table_insert_delete_and_history_use_the_selected_side(cx: &mut TestAppContext) {
+    use super::edit_menu::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let [l, r] = ["a.csv", "b.csv"].map(|name| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, "id,value\n1,one\n").unwrap();
+        p.to_string_lossy().into_owned()
+    });
+    let (window, page) = open_spec(cx, Spec::pair(l, r));
+    // Select a right-side value cell by its actual coordinate.
+    cx.update_window(window.into(), |_, w, cx| {
+        w.within(("row", 1usize))
+            .click(("cell", 1_000_001usize), cx);
+        w.render_frame(cx);
+        page.update(cx, |p, cx| {
+            assert!(p.edit_enabled(Command::DeleteColumn, w, cx));
+            p.run_edit(Command::DeleteColumn, w, cx);
+            assert!(p.dirty());
+            p.run_edit(Command::Undo, w, cx);
+            assert!(!p.dirty());
+            p.run_edit(Command::Redo, w, cx);
+            assert!(p.dirty());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn native_edit_menu_changes_with_the_active_session(cx: &mut TestAppContext) {
+    use super::{
+        edit_menu::{self, Command},
+        Desktop, Kind, OwnedMenuItem,
+    };
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(size(px(980.), px(650.)), |w, cx| {
+        let desktop = cx.new(|cx| {
+            Desktop::new(
+                vec![
+                    Spec::default(),
+                    Spec {
+                        kind: Kind::Dir,
+                        ..Default::default()
+                    },
+                ],
+                w,
+                cx,
+            )
+        });
+        Root::new(desktop, w, cx)
+    });
+    settle(cx, window);
+    cx.update_window(window.into(), |root, w, cx| {
+        let desktop = root
+            .downcast::<Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Desktop>()
+            .unwrap();
+        let has = |cx: &super::App, command| {
+            cx.get_menus().unwrap().iter().any(|menu| {
+                menu.items.iter().any(|item| match item {
+                    OwnedMenuItem::Action { action, .. } => {
+                        action
+                            .as_any()
+                            .downcast_ref::<edit_menu::EditAction>()
+                            .is_some_and(|a| a.0 == command)
+                            || action
+                                .as_any()
+                                .downcast_ref::<edit_menu::DisabledEditAction>()
+                                .is_some_and(|a| a.0 == command)
+                    }
+                    _ => false,
+                })
+            })
+        };
+        if cfg!(target_os = "macos") && w.is_window_active() {
+            assert!(has(cx, Command::Expand));
+            assert!(!has(cx, Command::Indent));
+            desktop.update(cx, |p, cx| p.select(Some(0), w, cx));
+            w.render_frame(cx);
+            assert!(!has(cx, Command::Expand));
+            assert!(has(cx, Command::Indent));
+        } else {
+            edit_menu::sync_native(edit_menu::items(Some(Kind::Dir), |_| false), cx);
+            assert!(has(cx, Command::Expand));
+            edit_menu::sync_native(edit_menu::items(Some(Kind::Diff), |_| false), cx);
+            assert!(!has(cx, Command::Expand));
+            assert!(has(cx, Command::Indent));
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn sync_folder_groups_keep_operation_indices() {
+    use super::{
+        grid::{Data, Grid},
+        Kind,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    std::fs::create_dir_all(left.join("nested")).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("nested/item.txt"), "new").unwrap();
+    let spec = Spec {
+        kind: Kind::Sync,
+        left: left.display().to_string(),
+        right: right.display().to_string(),
+        ..Default::default()
+    };
+    let mut grid = Grid::default();
+    grid.data = Data::load(&spec).unwrap();
+    grid.filter(0, "");
+    let plan = grid.data.sync.len();
+    assert!(grid.visible.iter().any(|&i| i >= plan));
+    for &i in grid.visible.iter().filter(|&&i| i < plan) {
+        assert_eq!(
+            grid.data.rows[i].plan_path.as_deref(),
+            Some(grid.data.sync[i].rel())
+        );
+    }
+    grid.collapsed.insert("nested/".into());
+    grid.filter(0, "");
+    assert!(grid.visible.iter().all(|&i| i >= plan));
+}
+
+#[gpui_kit::test]
+fn manual_merge_output_survives_source_actions_and_saves(cx: &mut TestAppContext) {
+    use super::{edit_menu::Command, Kind};
+    use crate::mergeview::Resolution;
+    let dir = tempfile::tempdir().unwrap();
+    let [base, left, right] = ["base", "left", "right"].map(|value| {
+        let path = dir.path().join(value);
+        std::fs::write(&path, format!("{value}\n")).unwrap();
+        path.display().to_string()
+    });
+    let out = dir.path().join("merged.txt");
+    let (window, page) = open_spec(
+        cx,
+        Spec {
+            kind: Kind::Merge,
+            base,
+            left,
+            right,
+            ..Default::default()
+        },
+    );
+    cx.update_window(window.into(), |_, w, cx| {
+        page.update(cx, |p, cx| {
+            p.output.update(cx, |s, cx| {
+                s.focus(w, cx);
+                s.select_all(w, cx);
+            })
+        });
+        w.render_frame(cx);
+        w.input("hand edit\n", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click(("row", 0usize), cx);
+        page.update(cx, |p, cx| {
+            assert!(p.dirty());
+            assert!(!p.edit_enabled(Command::Resolve(Resolution::Right, false), w, cx));
+            p.run_edit(Command::Resolve(Resolution::Right, false), w, cx);
+            assert_eq!(p.output.read(cx).value().as_ref(), "hand edit\n");
+        });
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    settle(cx, window);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hand edit\n");
+    assert!(!page.read_with(cx, |p, _| p.dirty()));
+}
+
+#[gpui_kit::test]
+fn hex_cut_and_undo_cover_all_selected_rows(cx: &mut TestAppContext) {
+    use super::{edit_menu::Command, Kind, Modifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let initial = (0..64u8).collect::<Vec<_>>();
+    let [left, right] = ["a.bin", "b.bin"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &initial).unwrap();
+        path.display().to_string()
+    });
+    let (window, page) = open_spec(
+        cx,
+        Spec {
+            kind: Kind::Hex,
+            left,
+            right,
+            ..Default::default()
+        },
+    );
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click_at(("row", 0usize), point(px(15.), px(12.)), cx);
+        w.click_with_options(
+            ("row", 2usize),
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(point(px(15.), px(12.)))
+                .with_modifiers(Modifiers {
+                    platform: cfg!(target_os = "macos"),
+                    control: !cfg!(target_os = "macos"),
+                    ..Default::default()
+                }),
+            cx,
+        );
+        page.update(cx, |p, cx| p.run_edit(Command::Cut, w, cx));
+        assert!(page.read(cx).dirty());
+        let clipboard = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(
+            super::formats::parse_hex_selection(&clipboard).unwrap(),
+            [&initial[..16], &initial[32..48]].concat()
+        );
+        page.update(cx, |p, cx| p.run_edit(Command::Undo, w, cx));
+        assert!(!page.read(cx).dirty());
+        page.update(cx, |p, cx| p.run_edit(Command::Redo, w, cx));
+        assert!(page.read(cx).dirty());
+    })
+    .unwrap();
+}
+
+#[test]
+fn compare_replacement_rules_keep_original_text() {
+    let original = ["path=/staging\n".into(), "path=/prod\n".into()];
+    let rules = [["/staging".into(), "/prod".into()]];
+    let model =
+        engine::compare_aligned(original.clone(), &Default::default(), &[], &rules).unwrap();
+    assert!(model.changes.is_empty());
+    assert_eq!(model.text, original);
+    assert_eq!(
+        engine::compare(original, &Default::default())
+            .unwrap()
+            .changes
+            .len(),
+        1
+    );
+}
+
+#[gpui_kit::test]
+fn merge_keyboard_can_take_base_without_triggering_grid_navigation(cx: &mut TestAppContext) {
+    use super::{edit_menu, Kind};
+    let dir = tempfile::tempdir().unwrap();
+    let [base, left, right] = ["base", "left", "right"].map(|value| {
+        let path = dir.path().join(value);
+        std::fs::write(&path, format!("{value}\n")).unwrap();
+        path.display().to_string()
+    });
+    let (window, page) = open_spec(
+        cx,
+        Spec {
+            kind: Kind::Merge,
+            base,
+            left,
+            right,
+            ..Default::default()
+        },
+    );
+    cx.update(edit_menu::shortcuts);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click(("row", 0usize), cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-down"
+            } else {
+                "ctrl-shift-down"
+            },
+            cx,
+        );
+        assert_eq!(page.read(cx).output.read(cx).value().as_ref(), "base\n");
+    })
+    .unwrap();
 }

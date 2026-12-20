@@ -9,6 +9,8 @@ pub enum ConvertMode {
     ToCrlf,
     /// 行尾 → LF
     ToLf,
+    SpacesToTabs,
+    ToCr,
 }
 
 /// P42-1：按模式转换文本内容（纯函数，供 TextEditTab/DiffTab 共用）
@@ -30,7 +32,20 @@ pub fn convert_content(content: &str, mode: ConvertMode) -> String {
             new
         }
         ConvertMode::TabsToSpaces => content.replace('\t', "    "),
-        ConvertMode::ToCrlf => content.replace("\r\n", "\n").replace('\n', "\r\n"),
-        ConvertMode::ToLf => content.replace("\r\n", "\n"),
+        ConvertMode::SpacesToTabs => content
+            .split_inclusive('\n')
+            .map(|line| {
+                let spaces = line.bytes().take_while(|&b| b == b' ').count();
+                format!("{}{}", "\t".repeat(spaces / 4), &line[spaces / 4 * 4..])
+            })
+            .collect(),
+        ConvertMode::ToCrlf | ConvertMode::ToLf | ConvertMode::ToCr => {
+            let text = content.replace("\r\n", "\n").replace('\r', "\n");
+            match mode {
+                ConvertMode::ToCrlf => text.replace('\n', "\r\n"),
+                ConvertMode::ToCr => text.replace('\n', "\r"),
+                _ => text,
+            }
+        }
     }
 }
