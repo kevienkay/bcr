@@ -1,0 +1,365 @@
+use super::{operations::EditGrid, *};
+use crate::{hexview::HexValueMode, imgcmp::DiffMode};
+use gpui_kit::base::Selectable;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+
+impl Page {
+    pub(super) fn advanced_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let kind = self.spec.kind;
+        let command = cx.entity().downgrade();
+        let mut bar = div()
+            .id("advanced")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(px(42.))
+            .bg(chrome(cx))
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_x_scroll();
+        if matches!(
+            kind,
+            Kind::Dir | Kind::Sync | Kind::Csv | Kind::Hex | Kind::Image | Kind::FindFiles
+        ) {
+            let hint = match kind {
+                Kind::Dir | Kind::Sync => "路径或筛选规则",
+                Kind::Csv => "值、列号或 列号=新值",
+                Kind::FindFiles => "查找内容",
+                Kind::Hex => "偏移或十六进制字节",
+                _ => "参数或 X,Y 偏移",
+            };
+            bar = bar
+                .child(
+                    div()
+                        .w(px(235.))
+                        .flex_shrink_0()
+                        .child(Input::new(&self.option).small()),
+                )
+                .child(div().text_color(t.muted_foreground).child(hint));
+        }
+        if self.text() {
+            let page = command.clone();
+            bar = bar.child(chip("text-advanced", "文本操作", cx).dropdown_menu(
+                move |mut menu, _, _| {
+                    for (index, label) in [
+                        "全部替换",
+                        "使用选区查找",
+                        "从剪贴板载入",
+                        "转换为 LF",
+                        "转换为 CRLF",
+                        "移除行尾空白",
+                        "制表符转空格",
+                        "切换行号",
+                        "切换空白符",
+                        "切换语法高亮",
+                        "切换文件信息",
+                        "切换上下 / 左右布局",
+                        "切换编辑锁定",
+                        "设置书签",
+                        "跳到书签",
+                        "清除书签",
+                        "标记对齐行 / 完成对齐",
+                        "清除手动对齐",
+                        "隔离当前差异",
+                        "忽略行尾空白",
+                        "忽略 CRLF 差异",
+                        "在文件中查找",
+                        "将当前行复制到左侧",
+                        "将当前行复制到右侧",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let page = page.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(tr(label)).on_click(move |_, w, cx| {
+                                let _ = page.update(cx, |p, cx| p.text_operation(index, w, cx));
+                            }));
+                    }
+                    menu
+                },
+            ));
+        }
+        match kind {
+            Kind::FindFiles => {
+                bar = bar.child(chip("search-files", "查找", cx).on_click(cx.listener(
+                    |p, _, w, cx| {
+                        p.spec.needle = p.option.read(cx).value().to_string();
+                        p.reload(w, cx);
+                    },
+                )));
+            }
+            Kind::Sync | Kind::Dir => {
+                let defs = if kind == Kind::Sync {
+                    vec![
+                        ("以左 → 右更新预览", Some(SyncMode::Update)),
+                        ("以左 → 右镜像预览", Some(SyncMode::Mirror)),
+                        ("以双向模式预览", Some(SyncMode::TwoWay)),
+                    ]
+                } else {
+                    vec![("从此比较创建同步会话", None)]
+                };
+                bar = bar.child(chip("directory-options", "文件夹操作", cx).dropdown_menu(
+                    move |mut menu, _, _| {
+                        for &(label, mode) in &defs {
+                            let page = command.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                                    let _ = page.update(cx, |p, cx| {
+                                        if p.busy {
+                                            return;
+                                        }
+                                        if let Some(mode) = mode {
+                                            p.spec.sync_mode = mode;
+                                            p.reload(w, cx)
+                                        } else {
+                                            cx.emit(Spec {
+                                                kind: Kind::Sync,
+                                                ..p.spec.clone()
+                                            })
+                                        }
+                                    });
+                                }));
+                        }
+                        for (index, label) in [
+                            "将参数设为左侧路径",
+                            "将参数设为右侧路径",
+                            "设置包含规则",
+                            "设置排除规则",
+                            "切换快速 / 内容比较",
+                            "切换移动检测",
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let page = command.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                                    let _ = page.update(cx, |p, cx| {
+                                        if p.busy {
+                                            return;
+                                        }
+                                        let input = p.option.read(cx).value();
+                                        let input = input.trim();
+                                        let rules = || {
+                                            input
+                                                .split(',')
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                                .collect()
+                                        };
+                                        match index {
+                                            0 | 1 => {
+                                                if input.is_empty() {
+                                                    p.status = "请填写目录或后端 URL".into();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let input = crate::vfs::archive_spec(input)
+                                                    .unwrap_or_else(|| input.into());
+                                                if index == 0 {
+                                                    p.spec.left = input
+                                                } else {
+                                                    p.spec.right = input
+                                                }
+                                            }
+                                            2 => p.spec.includes = rules(),
+                                            3 => p.spec.excludes = rules(),
+                                            4 => {
+                                                p.spec.compare_content =
+                                                    Some(!p.spec.compare_content.unwrap_or(true))
+                                            }
+                                            _ => {
+                                                p.spec.detect_moves =
+                                                    Some(!p.spec.detect_moves.unwrap_or(false))
+                                            }
+                                        }
+                                        p.reload(w, cx);
+                                    });
+                                }));
+                        }
+                        if kind == Kind::Dir {
+                            for (i, label) in [
+                                "后退",
+                                "前进",
+                                "比较父文件夹",
+                                "反选",
+                                "选择独有项",
+                                "清除选区",
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let page = command.clone();
+                                menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                    move |_, w, cx| {
+                                        let _ = page.update(cx, |p, cx| {
+                                            if i < 3 {
+                                                p.directory_navigation(i, w, cx)
+                                            } else {
+                                                p.directory_selection(i - 3, cx)
+                                            }
+                                        });
+                                    },
+                                ));
+                            }
+                        }
+                        menu
+                    },
+                ));
+                if kind == Kind::Sync {
+                    bar = bar.child(
+                        chip("execute-sync", "执行同步…", cx)
+                            .on_click(cx.listener(|p, _, w, cx| p.execute_sync(w, cx))),
+                    );
+                }
+            }
+            Kind::Csv | Kind::Hex => {
+                let commands = if kind == Kind::Csv {
+                    vec![
+                        ("应用主键（列名或从 0 开始的索引）", EditGrid::CsvKey),
+                        ("隐藏 / 显示相同列", EditGrid::CsvColumns),
+                        ("修改单元格（列号=内容）", EditGrid::SetCell),
+                        ("插入行", EditGrid::InsertRow),
+                        ("删除选中行", EditGrid::DeleteRow),
+                        ("插入列（列名或 列号=列名）", EditGrid::InsertColumn),
+                        ("按列排序（负数为降序）", EditGrid::SortRows),
+                    ]
+                } else {
+                    vec![
+                        ("跳到偏移", EditGrid::HexOffset),
+                        ("替换选中行字节", EditGrid::HexReplace),
+                        ("切换十进制地址", EditGrid::HexAddress),
+                        ("逐字节显示", EditGrid::HexOrder(HexValueMode::Raw)),
+                        ("小端序显示", EditGrid::HexOrder(HexValueMode::LittleEndian)),
+                        ("大端序显示", EditGrid::HexOrder(HexValueMode::BigEndian)),
+                    ]
+                };
+                bar = bar.child(chip("data-commands", "查看与编辑", cx).dropdown_menu(
+                    move |mut menu, _, _| {
+                        for (label, op) in commands.iter().copied().chain([
+                            ("复制选中行到剪贴板", EditGrid::Clipboard),
+                            ("复制到左侧", EditGrid::CopyRow(0)),
+                            ("复制到右侧", EditGrid::CopyRow(1)),
+                        ]) {
+                            let page = command.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                    let _ = page.update(cx, |p, cx| p.grid_edit(op, cx));
+                                }));
+                        }
+                        menu
+                    },
+                ));
+            }
+            Kind::Image => {
+                let side = self.side;
+                for (id, label, to) in [("image-left", "左图", 0), ("image-right", "右图", 1)] {
+                    bar = bar.child(chip(id, label, cx).selected(side == to).on_click(
+                        cx.listener(move |p, _, _, cx| {
+                            p.side = to;
+                            cx.notify()
+                        }),
+                    ));
+                }
+                bar = bar.child(chip("image-tools", "图像操作", cx).dropdown_menu(
+                    move |mut menu, _, _| {
+                        let labels = [
+                            "顺时针旋转",
+                            "逆时针旋转",
+                            "水平翻转",
+                            "垂直翻转",
+                            "上一帧",
+                            "下一帧",
+                            "精确比较",
+                            "应用容差（0–255）",
+                            "应用最小差异面积",
+                            "混合模式（容差,面积）",
+                            "应用差异偏移（X,Y）",
+                            "重置偏移",
+                            "设置缩放百分比（0 自动）",
+                        ];
+                        for (i, label) in labels.into_iter().enumerate() {
+                            let page = command.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                                    let _ = page.update(cx, |p, cx| {
+                                        let side = p.side;
+                                        let max =
+                                            p.grid.data.picture.as_ref().map_or(1, |p| p.count());
+                                        let value = p.option.read(cx).value();
+                                        p.update_image(
+                                            |o| {
+                                                let arg = value.trim();
+                                                let pair = || {
+                                                    arg.split_once(',').ok_or_else(|| {
+                                                        anyhow::anyhow!(
+                                                            "请输入用逗号分隔的两个数值"
+                                                        )
+                                                    })
+                                                };
+                                                match i {
+                                                    0 | 1 => {
+                                                        o.angle[side] = (o.angle[side]
+                                                            + if i == 0 { 90 } else { 270 })
+                                                            % 360
+                                                    }
+                                                    2 => o.mirror_x[side] = !o.mirror_x[side],
+                                                    3 => o.mirror_y[side] = !o.mirror_y[side],
+                                                    4 => o.frame = (o.frame + max - 1) % max,
+                                                    5 => o.frame = (o.frame + 1) % max,
+                                                    6 => o.mode = DiffMode::Exact,
+                                                    7 => {
+                                                        o.mode = DiffMode::Tolerance;
+                                                        o.tolerance = arg.parse()?
+                                                    }
+                                                    8 => {
+                                                        o.mode = DiffMode::MismatchRange;
+                                                        o.area = arg.parse()?
+                                                    }
+                                                    9 => {
+                                                        let (a, b) = pair()?;
+                                                        o.mode = DiffMode::Mixed;
+                                                        o.tolerance = a.trim().parse()?;
+                                                        o.area = b.trim().parse()?
+                                                    }
+                                                    10 => {
+                                                        let (a, b) = pair()?;
+                                                        o.offset = [
+                                                            a.trim()
+                                                                .parse::<i32>()?
+                                                                .clamp(-8192, 8192),
+                                                            b.trim()
+                                                                .parse::<i32>()?
+                                                                .clamp(-8192, 8192),
+                                                        ]
+                                                    }
+                                                    11 => o.offset = [0, 0],
+                                                    _ => o.zoom = arg.parse::<u16>()?.min(800),
+                                                }
+                                                Ok(())
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }));
+                        }
+                        menu
+                    },
+                ));
+            }
+            _ => {}
+        }
+        bar.child(chip("report", "导出报告…", cx).on_click(cx.listener(|p, _, _, cx| p.report(cx))))
+    }
+}
+
+fn chip(id: &'static str, label: &'static str, _: &App) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants};
+    Button::new(id).label(tr(label)).ghost().small()
+}

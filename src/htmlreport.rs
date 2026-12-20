@@ -177,7 +177,7 @@ fn fmt_size(n: u64) -> String {
 }
 
 /// HTML 转义
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

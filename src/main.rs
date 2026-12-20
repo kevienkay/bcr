@@ -6,7 +6,12 @@ mod diff;
 mod encoding;
 mod external;
 mod fsscan;
+#[cfg(feature = "legacy-egui")]
 mod gui;
+#[cfg(not(feature = "legacy-egui"))]
+#[path = "desktop/mod.rs"]
+mod gui;
+mod gui_args;
 mod hex;
 mod hexview;
 mod highlight;
@@ -28,6 +33,7 @@ mod sideview;
 mod sync;
 mod systemtime_secs;
 mod task;
+mod textops;
 mod version;
 mod vfs;
 
@@ -99,7 +105,7 @@ enum Commands {
     /// 比较规则 Profile（save/list/delete，可复用规则集）
     Profile(profile::ProfileArgs),
 
-    /// GUI 并排 Diff 视图（egui）
+    /// GUI 并排 Diff 视图
     Gui(gui::GuiArgs),
 
     /// 执行/校验任务清单（纯数据 JSON/TOML 步骤列表）

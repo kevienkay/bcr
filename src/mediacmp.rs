@@ -238,6 +238,7 @@ pub struct PcmData {
     pub samples: Vec<f32>,
 }
 
+#[cfg(feature = "legacy-egui")]
 impl PcmData {
     /// 时长（秒）；无采样或采样率缺失时为 0
     pub fn duration_secs(&self) -> f64 {

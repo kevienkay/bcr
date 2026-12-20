@@ -12,7 +12,10 @@ walkdir = "2"
 blake3 = "1"
 globset = "0.4"
 filetime = "0.2"
-eframe = "0.36.1"
+anyhow = "1"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "x11", "component", "assets", "syntect"] }
+eframe = { version = "0.36.1", optional = true }
+egui_kittest = { version = "0.36", optional = true, features = ["snapshot", "wgpu", "eframe"] }
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
@@ -36,17 +39,17 @@ quick-xml = "0.37"
 regex = "1"
 rust-s3 = { version = "0.37.2", default-features = false, features = ["blocking", "with-tokio"] }
 serde_json = "1.0.151"
-arboard = "3"
+arboard = { version = "3", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 cab = "0.6.0"
 
 # P58：muda 原生顶部菜单栏；仅 macOS/Windows 目标编译（Linux 无原生菜单，保留窗口内菜单栏）
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = "0.17"
+muda = { version = "0.17", optional = true }
 [target.'cfg(target_os = "windows")'.dependencies]
-muda = "0.17"
+muda = { version = "0.17", optional = true }
 # P58：Windows 原生菜单需从 winit 窗口提取 HWND
-raw-window-handle = "0.6"
+raw-window-handle = { version = "0.6", optional = true }
 
 # 正式分发：build.rs 用 winresource 把 bcr.ico 嵌入 exe 资源节（仅 Windows）
 [target.'cfg(windows)'.build-dependencies]
@@ -55,7 +58,13 @@ winresource = "0.1"
 [dev-dependencies]
 tempfile = "3"
 criterion = { version = "0.5", default-features = false }
-egui_kittest = { version = "0.36", features = ["snapshot", "wgpu", "eframe"] }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "x11", "component", "assets", "syntect", "test-support"] }
+
+[features]
+legacy-egui = ["dep:arboard", "dep:eframe", "dep:egui_kittest", "dep:muda", "dep:raw-window-handle"]
+
+[profile.dev]
+debug = 0
 
 [[bench]]
 name = "core"

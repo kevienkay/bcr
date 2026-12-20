@@ -60,6 +60,7 @@ pub fn read_input(path: &str) -> io::Result<TextFile> {
 }
 
 /// 读取本地文件并解码（不处理 stdin）
+#[cfg(feature = "legacy-egui")]
 pub fn read_text(path: &str) -> io::Result<TextFile> {
     check_size(path)?;
     let data = read_mmap(path)?;

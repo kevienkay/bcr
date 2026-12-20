@@ -1,3 +1,4 @@
+#![cfg(feature = "legacy-egui")]
 //! UI 自动化冒烟测试（egui_kittest）：
 //! 证明 bcr 的 GUI 可以在无显示环境下驱动真实交互（点击/输入/断言），
 //! 且可在 GitHub Actions 三平台 CI 上运行（纯软件渲染，无需 X/Wayland）。

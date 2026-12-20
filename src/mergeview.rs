@@ -43,6 +43,7 @@ pub enum Resolution {
 
 /// 三路合并视图的一行（三栏对齐）
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "legacy-egui"), allow(dead_code))]
 pub struct MergeRow {
     pub base: Option<Cell>,
     pub left: Option<Cell>,
@@ -269,44 +270,51 @@ pub fn render_merged(view: &MergeView, label_l: &str, label_r: &str) -> (Vec<Str
                         }
                     }
                 } else {
-                    for (i, lr) in blk.line_res.iter().enumerate() {
-                        match lr {
-                            Some(Resolution::Left) => {
-                                if let Some(l) = blk.left.get(i) {
-                                    out.push(l.clone());
-                                }
+                    let count = blk.left.len().max(blk.right.len()).max(blk.base.len());
+                    let resolution = |i| {
+                        blk.line_res
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .filter(|r| *r != Resolution::Auto)
+                            .unwrap_or(blk.resolution)
+                    };
+                    let mut i = 0;
+                    let mut has_unresolved = false;
+                    while i < count {
+                        let res = resolution(i);
+                        if res == Resolution::Auto {
+                            has_unresolved = true;
+                            let start = i;
+                            while i < count && resolution(i) == Resolution::Auto {
+                                i += 1;
                             }
-                            Some(Resolution::Right) => {
-                                if let Some(r) = blk.right.get(i) {
-                                    out.push(r.clone());
-                                }
-                            }
-                            Some(Resolution::Base) => {
-                                if let Some(b) = blk.base.get(i) {
-                                    out.push(b.clone());
-                                }
-                            }
-                            // 行级未解决 → 跟随块 resolution（未设行取整块语义）
-                            _ => match blk.resolution {
-                                Resolution::Right => {
-                                    if let Some(r) = blk.right.get(i) {
-                                        out.push(r.clone());
-                                    }
-                                }
-                                Resolution::Base => {
-                                    if let Some(b) = blk.base.get(i) {
-                                        out.push(b.clone());
-                                    }
-                                }
-                                // Auto/Left/顺序合并 → 默认取左（与块级 Auto 默认一致）
-                                _ => {
-                                    if let Some(l) = blk.left.get(i) {
-                                        out.push(l.clone());
-                                    }
-                                }
-                            },
+                            out.push(format!("<<<<<<< {label_l}"));
+                            out.extend(blk.left.iter().take(i).skip(start).cloned());
+                            out.push("=======".into());
+                            out.extend(blk.right.iter().take(i).skip(start).cloned());
+                            out.push(format!(">>>>>>> {label_r}"));
+                            continue;
                         }
+                        let left = blk.left.get(i).cloned();
+                        let right = blk.right.get(i).cloned();
+                        match res {
+                            Resolution::Left => out.extend(left),
+                            Resolution::Right => out.extend(right),
+                            Resolution::Base => out.extend(blk.base.get(i).cloned()),
+                            Resolution::LeftThenRight => {
+                                out.extend(left);
+                                out.extend(right);
+                            }
+                            Resolution::RightThenLeft => {
+                                out.extend(right);
+                                out.extend(left);
+                            }
+                            Resolution::Auto => unreachable!(),
+                        }
+                        i += 1;
                     }
+                    unresolved += usize::from(has_unresolved);
                 }
             }
             BlockKind::LeftOnly | BlockKind::Same => out.extend(blk.left.iter().cloned()),
@@ -488,6 +496,45 @@ mod tests {
         v2.blocks[bi2].line_res = vec![Some(Resolution::Left), None];
         let (out2, _) = render_merged(&v2, "LEFT", "RIGHT");
         assert_eq!(out2, vec!["L1", "b2"], "未解决行应跟随块级取 base");
+    }
+
+    #[test]
+    fn partial_resolution_keeps_unresolved_markers_and_unlisted_lines() {
+        let mut view = build_merge_view("b1\nb2\nb3\n", "L1\nL2\nL3\n", "R1\nR2\nR3\n");
+        let block = view.conflict_block_indices[0];
+        view.blocks[block].line_res = vec![Some(Resolution::Right)];
+        let (lines, unresolved) = render_merged(&view, "LEFT", "RIGHT");
+        assert_eq!(unresolved, 1);
+        assert_eq!(
+            lines,
+            [
+                "R1",
+                "<<<<<<< LEFT",
+                "L2",
+                "L3",
+                "=======",
+                "R2",
+                "R3",
+                ">>>>>>> RIGHT"
+            ]
+        );
+
+        view.blocks[block].resolution = Resolution::LeftThenRight;
+        assert_eq!(
+            render_merged(&view, "LEFT", "RIGHT"),
+            (
+                vec!["R1", "L2", "R2", "L3", "R3"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                0
+            )
+        );
+        view.blocks[block].line_res = vec![Some(Resolution::RightThenLeft)];
+        assert_eq!(
+            render_merged(&view, "LEFT", "RIGHT").0,
+            ["R1", "L1", "L2", "R2", "L3", "R3"]
+        );
     }
 
     #[test]

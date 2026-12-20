@@ -3,12 +3,16 @@
 //! 将行级 diff ops 展开为"并排行"序列：每一行同时描述左侧与右侧的
 //! 单元格内容（含行内高亮分段）。GUI 只负责渲染该模型，逻辑可单元测试。
 
+#[cfg(any(test, feature = "legacy-egui"))]
 use crate::diff::normalize_line;
+#[cfg(any(test, feature = "legacy-egui"))]
 use crate::render::intra_line;
+#[cfg(any(test, feature = "legacy-egui"))]
 use similar::{capture_diff_slices, Algorithm, DiffTag};
 
 /// 并排视图的一行
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(test, feature = "legacy-egui"))]
 pub struct SideRow {
     /// 左侧单元格（无内容则为 None，表示此行右侧是插入）
     pub left: Option<Cell>,
@@ -29,6 +33,7 @@ pub struct Cell {
     pub segments: Vec<(String, bool)>,
 }
 
+#[cfg(any(test, feature = "legacy-egui"))]
 impl Cell {
     fn plain(text: &str) -> Self {
         Cell {
@@ -40,6 +45,7 @@ impl Cell {
 
 /// 按最大字符数把单元格拆成多条视觉行（A8 自动换行）。
 /// 拆分段时同步切分高亮 segments，保持行内高亮语义。
+#[cfg(any(test, feature = "legacy-egui"))]
 pub fn wrap_cell(cell: &Cell, max_chars: usize) -> Vec<Cell> {
     if max_chars == 0 || cell.text.chars().count() <= max_chars {
         return vec![cell.clone()];
@@ -80,6 +86,7 @@ pub fn wrap_cell(cell: &Cell, max_chars: usize) -> Vec<Cell> {
 /// 按最大字符数把并排行展开为视觉行（A8 自动换行）。
 /// 返回 (视觉行列表, 每条视觉行对应的原始行索引)。
 /// 行号只在每段首行显示；短侧用空单元格占位保持对齐。
+#[cfg(any(test, feature = "legacy-egui"))]
 pub fn wrap_rows(rows: &[SideRow], max_chars: usize) -> (Vec<SideRow>, Vec<usize>) {
     let mut out = Vec::new();
     let mut idx = Vec::new();
@@ -115,6 +122,7 @@ pub fn wrap_rows(rows: &[SideRow], max_chars: usize) -> (Vec<SideRow>, Vec<usize
 
 /// 行级状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(test, feature = "legacy-egui"))]
 pub enum RowTag {
     Equal,
     Delete,
@@ -124,6 +132,7 @@ pub enum RowTag {
 
 /// 差异统计
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "legacy-egui"))]
 pub struct Stats {
     pub equal: usize,
     pub delete: usize,
@@ -132,7 +141,8 @@ pub struct Stats {
 }
 
 /// 忽略选项（与 CLI diff 对齐）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ViewOptions {
     pub ignore_whitespace: bool,
     pub ignore_trailing: bool,
@@ -148,6 +158,7 @@ pub struct ViewOptions {
 /// 行级 diff 基于归一化后的比较键（与 CLI 一致），但单元格内容始终是原始行。
 /// Replace 行对做字符级 diff 得到行内高亮分段。
 /// 非法内容过滤正则返回 Err（GUI 显示错误，不静默丢弃导致忽略失效）。
+#[cfg(any(test, feature = "legacy-egui"))]
 pub fn build_rows(
     left: &str,
     right: &str,

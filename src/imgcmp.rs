@@ -162,7 +162,8 @@ pub fn compare_images(left: RgbaImage, right: RgbaImage) -> ImgPair {
 }
 
 /// P37-1e：差异判定模式（BC Picture Compare 视图菜单）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffMode {
     /// 精确逐像素比较（默认）
     #[default]

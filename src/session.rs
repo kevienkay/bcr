@@ -30,6 +30,9 @@ pub struct Session {
     /// 最近使用时间（unix 秒，会话中心排序）
     #[serde(default)]
     pub last_used: Option<u64>,
+    /// Optional desktop view and options; CLI sessions without this remain valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gui: Option<toml::Value>,
 }
 
 fn default_true() -> bool {
@@ -145,6 +148,7 @@ fn run_save(a: &SaveArgs) -> i32 {
             excludes: a.excludes.clone(),
             favorite: false,
             last_used: None,
+            gui: None,
         },
     );
     match save_all(&all) {
@@ -259,6 +263,7 @@ mod tests {
                 excludes: vec!["target/**".into()],
                 favorite: true,
                 last_used: Some(123456),
+                gui: None,
             },
         );
         let toml_str = toml::to_string_pretty(&s).unwrap();

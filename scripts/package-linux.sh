@@ -62,7 +62,7 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: bcr <noreply@example.com>
-Depends: libgtk-3-0, libxkbcommon0, libgl1
+Depends: libgtk-3-0, libxkbcommon0, libxkbcommon-x11-0, libgl1, libvulkan1, libfontconfig1
 Description: Beyond Compare 风格的文件对比工具（Rust 实现）
  文本/文件夹/三路合并/图片/音频标签/CSV 对比，14 种存储后端，GUI + CLI。
 EOF

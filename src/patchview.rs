@@ -23,6 +23,7 @@ pub struct ParsedPatch {
 }
 
 /// 判断文件是否为补丁文件（扩展名 .patch/.diff）
+#[cfg(any(test, feature = "legacy-egui"))]
 pub fn is_patch_file(path: &str) -> bool {
     let ext = std::path::Path::new(path)
         .extension()

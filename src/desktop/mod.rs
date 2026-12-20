@@ -1,0 +1,1027 @@
+//! GPUI desktop entry point. A tab owns its editors and its background work.
+mod engine;
+mod formats;
+mod grid;
+mod locale;
+mod page;
+mod settings;
+mod surface;
+mod windows;
+use locale::tr;
+#[cfg(test)]
+mod tests;
+
+pub use crate::gui_args::GuiArgs;
+use crate::{hexview as hex_mode, sideview::ViewOptions};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    component::{
+        theme::{Theme, ThemeMode},
+        ActiveTheme, Icon, Sizable,
+    },
+    *,
+};
+use page::Page;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    #[default]
+    Diff,
+    Dir,
+    Sync,
+    Edit,
+    Patch,
+    FindFiles,
+    Merge,
+    FolderMerge,
+    Image,
+    Csv,
+    Media,
+    Hex,
+}
+impl Kind {
+    fn info(self) -> (&'static str, &'static str, u32) {
+        let (label, icon, color) = match self {
+            Self::Diff => ("文本比较", "file-diff", 0x2479dd),
+            Self::Sync => ("文件夹同步", "refresh-cw", 0x7762b5),
+            Self::Dir => ("文件夹比较", "folders", 0xd48413),
+            Self::Edit => ("文本编辑", "file-pen-line", 0x2479dd),
+            Self::FindFiles => ("在文件中查找", "file-search", 0x2479dd),
+            Self::Patch => ("文本补丁", "file-code", 0x8963c8),
+            Self::Merge => ("文本合并", "git-merge", 0x8761d2),
+            Self::FolderMerge => ("文件夹合并", "folder-sync", 0xd48413),
+            Self::Image => ("图片比较", "image", 0x128d71),
+            Self::Csv => ("表格比较", "table", 0x14865c),
+            Self::Media => ("媒体比较", "audio-lines", 0x8761d2),
+            Self::Hex => ("十六进制比较", "binary", 0xd45142),
+        };
+        (tr(label), icon, color)
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Spec {
+    kind: Kind,
+    left: String,
+    right: String,
+    base: String,
+    out: String,
+    opts: ViewOptions,
+    includes: Vec<String>,
+    excludes: Vec<String>,
+    member: [String; 2],
+    #[serde(skip)]
+    initial_text: Option<[String; 2]>,
+    sync_mode: SyncMode,
+    compare_content: Option<bool>,
+    detect_moves: Option<bool>,
+    csv_key: Option<String>,
+    needle: String,
+    opening_line: Option<u32>,
+    hex_mode: hex_mode::HexValueMode,
+    hex_decimal: bool,
+    image: formats::ImageOptions,
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SyncMode {
+    #[default]
+    Update,
+    Mirror,
+    TwoWay,
+}
+impl SyncMode {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Mirror => "mirror",
+            Self::TwoWay => "two-way",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Update => "左 → 右更新",
+            Self::Mirror => "左 → 右镜像",
+            Self::TwoWay => "双向同步",
+        }
+    }
+}
+
+impl Spec {
+    fn from_session(s: crate::session::Session) -> Self {
+        let mut spec = s
+            .gui
+            .and_then(|value| value.try_into::<Self>().ok())
+            .unwrap_or_else(|| Self::pair(s.left.clone(), s.right.clone()));
+        spec.left = s.left;
+        spec.right = s.right;
+        spec.compare_content = Some(s.compare_content);
+        spec.detect_moves = Some(s.detect_moves);
+        spec.includes = s.includes;
+        spec.excludes = s.excludes;
+        spec
+    }
+
+    fn session(
+        &self,
+        favorite: bool,
+        last_used: Option<u64>,
+    ) -> anyhow::Result<crate::session::Session> {
+        Ok(crate::session::Session {
+            left: self.left.clone(),
+            right: self.right.clone(),
+            includes: self.includes.clone(),
+            excludes: self.excludes.clone(),
+            compare_content: self.compare_content.unwrap_or(true),
+            detect_moves: self.detect_moves.unwrap_or(false),
+            favorite,
+            last_used,
+            gui: Some(toml::Value::try_from(self)?),
+        })
+    }
+
+    fn paths(&self) -> [&str; 2] {
+        [&self.left, &self.right]
+    }
+    fn pair(left: String, right: String) -> Self {
+        let mut spec = Self {
+            left,
+            right,
+            ..Default::default()
+        };
+        let paths = spec.paths();
+        if paths.iter().any(|p| crate::vfs::is_remote(p)) {
+            spec.kind = Kind::Dir;
+            if let Some(path) = crate::vfs::archive_spec(&spec.left) {
+                spec.left = path
+            }
+            if let Some(path) = crate::vfs::archive_spec(&spec.right) {
+                spec.right = path
+            }
+        } else if Path::new(paths[0]).is_dir()
+            && (paths[1].is_empty() || Path::new(paths[1]).is_dir())
+        {
+            spec.kind = Kind::Dir
+        } else if let [Some(l), Some(r)] = paths.map(crate::vfs::archive_spec) {
+            spec.kind = Kind::Dir;
+            spec.left = l;
+            spec.right = r;
+        } else if paths.iter().all(|p| crate::csvcmp::is_csv_file(p)) {
+            spec.kind = Kind::Csv
+        } else if paths
+            .iter()
+            .all(|p| matches!(ext(p).as_str(), "mp3" | "wav" | "flac"))
+        {
+            spec.kind = Kind::Media
+        } else if paths
+            .iter()
+            .all(|p| !p.is_empty() && crate::imgcmp::is_image_file(p))
+        {
+            spec.kind = Kind::Image
+        }
+        spec
+    }
+    fn title(&self) -> String {
+        if let Some(m) = self.member.iter().find(|s| !s.is_empty()) {
+            return Path::new(m)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+        let [l, r] = self.paths().map(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(p)
+        });
+        if l.is_empty() && r.is_empty() {
+            return if self.initial_text.is_some() {
+                tr("隔离差异").into()
+            } else {
+                self.kind.info().0.into()
+            };
+        }
+        if r.is_empty() || l == r {
+            l.into()
+        } else {
+            format!("{l} ⇄ {r}")
+        }
+    }
+}
+fn ext(p: &str) -> String {
+    Path::new(p)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+#[derive(Serialize, Deserialize)]
+struct Workspace {
+    tabs: Vec<Spec>,
+}
+fn initial(args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
+    if let Some(path) = &args.workspace {
+        return Ok(toml::from_str::<Workspace>(&std::fs::read_to_string(path)?)?.tabs);
+    }
+    let mut s = Spec::default();
+    if let Some(m) = args.merge.as_ref().or(args.merge_dir.as_ref()) {
+        s.kind = if m.len() == 4 {
+            Kind::FolderMerge
+        } else {
+            Kind::Merge
+        };
+        s.base = m[0].clone();
+        s.left = m[1].clone();
+        s.right = m[2].clone();
+        s.out = m.get(3).cloned().unwrap_or_default();
+    } else if let Some(p) = &args.edit {
+        s.kind = Kind::Edit;
+        s.left = p.clone()
+    } else if let Some(p) = &args.patch {
+        s.kind = Kind::Patch;
+        s.left = p.clone()
+    } else if let Some(l) = &args.left {
+        s = Spec::pair(l.clone(), args.right.clone().unwrap_or_default())
+    } else {
+        return Ok(vec![]);
+    }
+    s.opts = ViewOptions {
+        ignore_whitespace: args.ignore_whitespace,
+        ignore_trailing: args.ignore_trailing,
+        ignore_case: args.ignore_case,
+        ignore_crlf: args.ignore_crlf,
+        ignore_lines: args.ignore_lines.clone(),
+    };
+    Ok(vec![s])
+}
+fn chrome(cx: &App) -> Hsla {
+    if cx.theme().is_dark() {
+        cx.theme().secondary
+    } else {
+        rgb(0xf0f3f5).into()
+    }
+}
+fn icon(name: &str) -> Icon {
+    Icon::empty()
+        .path(format!("icons/{name}.svg"))
+        .size(px(17.))
+}
+fn confirm(message: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("bcr")
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+fn error(message: impl ToString) {
+    rfd::MessageDialog::new()
+        .set_title("bcr")
+        .set_description(message.to_string())
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
+fn pick(dir: bool, name: &str) -> Option<String> {
+    let d = rfd::FileDialog::new().set_title(name);
+    let p = if dir { d.pick_folder() } else { d.pick_file() }?;
+    Some(p.to_string_lossy().into_owned())
+}
+
+struct Desktop {
+    tabs: Vec<Entity<Page>>,
+    active: Option<usize>,
+    focus: FocusHandle,
+    sessions: Vec<(String, Spec)>,
+    session_name: Entity<gpui_kit::component::input::InputState>,
+    session_edit: bool,
+}
+impl Desktop {
+    fn new(specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let sessions = Self::stored_sessions();
+        let session_name = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).placeholder(tr("会话名"))
+        });
+        let mut this = Self {
+            tabs: vec![],
+            active: None,
+            focus,
+            sessions,
+            session_name,
+            session_edit: false,
+        };
+        for s in specs {
+            this.open(s, window, cx);
+        }
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |w, cx| {
+            let close = weak.upgrade().is_none_or(|d| d.read(cx).can_quit(cx));
+            if close {
+                settings::Settings::persist_dimensions(w, cx);
+            }
+            close
+        });
+        this
+    }
+    fn stored_sessions() -> Vec<(String, Spec)> {
+        let mut entries = crate::session::load()
+            .sessions
+            .into_iter()
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, s)| {
+            (
+                std::cmp::Reverse(s.favorite),
+                std::cmp::Reverse(s.last_used),
+            )
+        });
+        entries
+            .into_iter()
+            .map(|(name, s)| (name, Spec::from_session(s)))
+            .collect()
+    }
+    fn show_session_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.active else { return };
+        self.session_edit = true;
+        self.session_name.update(cx, |s, cx| {
+            s.set_value(self.tabs[i].read(cx).spec.title(), w, cx)
+        });
+        self.session_name.update(cx, |s, cx| s.focus(w, cx));
+        cx.notify()
+    }
+    fn save_session(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(i) = self.active else { return };
+        let spec = &self.tabs[i].read(cx).spec;
+        if spec.left.is_empty()
+            || (!matches!(spec.kind, Kind::Edit | Kind::Patch | Kind::FindFiles)
+                && spec.right.is_empty())
+            || spec.initial_text.is_some()
+        {
+            error(tr("请先选择会话路径"));
+            return;
+        }
+        let mut sessions = crate::session::load();
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|t| t.as_secs());
+        let favorite = sessions.sessions.get(&name).is_some_and(|s| s.favorite);
+        if sessions.sessions.contains_key(&name) && !confirm(&format!("覆盖会话 {name}？")) {
+            return;
+        }
+        let session = match spec.session(favorite, now) {
+            Ok(s) => s,
+            Err(e) => {
+                error(e);
+                return;
+            }
+        };
+        sessions.sessions.insert(name, session);
+        if let Err(e) = crate::session::save_all(&sessions) {
+            error(e);
+            return;
+        }
+        self.sessions = Self::stored_sessions();
+        self.session_edit = false;
+        cx.notify();
+    }
+    fn update_session(&mut self, name: &str, delete: bool, cx: &mut Context<Self>) {
+        let mut sessions = crate::session::load();
+        if delete {
+            if !confirm(&format!("删除会话 {name}？")) {
+                return;
+            }
+            sessions.sessions.remove(name);
+        } else if let Some(s) = sessions.sessions.get_mut(name) {
+            s.favorite = !s.favorite;
+        }
+        if let Err(e) = crate::session::save_all(&sessions) {
+            error(e);
+            return;
+        }
+        self.sessions = Self::stored_sessions();
+        cx.notify();
+    }
+    fn has_changes(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| t.read(cx).dirty())
+    }
+    fn has_jobs(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| t.read(cx).busy)
+    }
+    fn can_quit(&self, cx: &App) -> bool {
+        if self.has_jobs(cx) {
+            error(tr("请等待当前操作完成"));
+            return false;
+        }
+        !self.has_changes(cx) || confirm("仍有未保存的修改。放弃修改并退出？")
+    }
+    fn open(&mut self, s: Spec, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = cx.new(|cx| Page::new(s, w, cx));
+        cx.subscribe_in(&tab, w, |this, _, s: &Spec, w, cx| {
+            this.open(s.clone(), w, cx)
+        })
+        .detach();
+        cx.observe(&tab, |_, _, cx| cx.notify()).detach();
+        self.active = Some(self.tabs.len());
+        self.tabs.push(tab);
+        cx.notify();
+    }
+    fn select(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        if let Some(i) = index {
+            self.tabs[i].read(cx).focus.clone().focus(w, cx)
+        } else {
+            self.focus.focus(w, cx)
+        }
+        cx.notify()
+    }
+    fn close(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs[i].read(cx).busy {
+            error(tr("请等待当前操作完成"));
+            return;
+        }
+        if self.tabs[i].read(cx).dirty() && !confirm("放弃此标签中未保存的修改？") {
+            return;
+        }
+        self.tabs.remove(i);
+        let next = self.active.and_then(|a| {
+            if a > i {
+                Some(a - 1)
+            } else if a < self.tabs.len() {
+                Some(a)
+            } else {
+                self.tabs.len().checked_sub(1)
+            }
+        });
+        self.select(next, w, cx)
+    }
+    fn choose(&mut self, k: Kind, w: &mut Window, cx: &mut Context<Self>) {
+        let mut s = Spec {
+            kind: k,
+            ..Default::default()
+        };
+        if let Some(settings) = cx.try_global::<settings::Settings>() {
+            settings.apply_defaults(&mut s);
+        }
+
+        match k {
+            Kind::Edit | Kind::Patch => {
+                let Some(path) = pick(false, k.info().0) else {
+                    return;
+                };
+                s.left = path
+            }
+            Kind::Merge | Kind::FolderMerge => {
+                let dir = k == Kind::FolderMerge;
+                let Some(b) = pick(dir, "选择共同祖先") else {
+                    return;
+                };
+                let Some(l) = pick(dir, "选择左侧") else {
+                    return;
+                };
+                let Some(r) = pick(dir, "选择右侧") else {
+                    return;
+                };
+                s.base = b;
+                s.left = l;
+                s.right = r;
+                if dir {
+                    let Some(o) = pick(true, "选择输出目录") else {
+                        return;
+                    };
+                    s.out = o
+                }
+            }
+            _ => {}
+        }
+        self.open(s, w, cx)
+    }
+    fn dropped(&mut self, files: &ExternalPaths, w: &mut Window, cx: &mut Context<Self>) {
+        let mut paths = files
+            .paths()
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned());
+        let Some(l) = paths.next() else { return };
+        if let Some(r) = paths.next() {
+            self.open(Spec::pair(l, r), w, cx)
+        } else if Path::new(&l).is_dir() {
+            self.open(
+                Spec {
+                    left: l,
+                    kind: Kind::Dir,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            )
+        } else {
+            self.open(Spec::pair(l, String::new()), w, cx)
+        }
+    }
+    fn workspace(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let dialog = rfd::FileDialog::new().add_filter("工作空间", &["toml"]);
+        if save {
+            let tabs = self
+                .tabs
+                .iter()
+                .map(|t| &t.read(cx).spec)
+                .filter(|s| s.initial_text.is_none())
+                .cloned()
+                .collect();
+            if let Some(path) = dialog.set_file_name("bcr-workspace.toml").save_file() {
+                match toml::to_string_pretty(&Workspace { tabs }) {
+                    Ok(s) => {
+                        if let Err(e) = std::fs::write(path, s) {
+                            error(e)
+                        }
+                    }
+                    Err(e) => error(e),
+                }
+            }
+        } else if let Some(path) = dialog.pick_file() {
+            match initial(&GuiArgs {
+                workspace: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            }) {
+                Ok(specs) => {
+                    for s in specs {
+                        self.open(s, w, cx)
+                    }
+                }
+                Err(e) => error(e),
+            }
+        }
+    }
+    fn home(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .w(px(280.))
+                    .flex()
+                    .flex_col()
+                    .bg(chrome(cx))
+                    .border_r_1()
+                    .border_color(t.border)
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .px_2()
+                            .py_2()
+                            .child("已保存的会话"),
+                    )
+                    .child(
+                        div()
+                            .id("sessions")
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .children(self.sessions.iter().enumerate().map(|(i, (name, s))| {
+                                use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+                                let s = s.clone();
+                                let name = name.clone();
+                                let list = cx.entity().downgrade();
+                                div()
+                                    .id(("session", i))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(t.accent))
+                                    .child(icon(s.kind.info().1))
+                                    .child(div().truncate().child(name.clone()))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.open(s.clone(), w, cx)
+                                    }))
+                                    .context_menu(move |mut menu, _, _| {
+                                        for (i, label) in
+                                            ["切换收藏", "删除会话"].into_iter().enumerate()
+                                        {
+                                            let root = list.clone();
+                                            let name = name.clone();
+                                            menu =
+                                                menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                                    move |_, _, cx| {
+                                                        let _ = root.update(cx, |p, cx| {
+                                                            p.update_session(&name, i == 1, cx)
+                                                        });
+                                                    },
+                                                ));
+                                        }
+                                        menu
+                                    })
+                            }))
+                            .when(self.sessions.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(t.muted_foreground)
+                                        .px_2()
+                                        .child("暂无保存的会话"),
+                                )
+                            }),
+                    )
+                    .children(
+                        ["打开工作空间…", "保存工作空间…"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, label)| {
+                                div()
+                                    .id(label)
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .hover(|d| d.bg(t.accent))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.workspace(i == 1, w, cx)
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap_5()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("新建会话"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .max_w(px(600.))
+                            .justify_center()
+                            .children(
+                                [
+                                    Kind::Dir,
+                                    Kind::Sync,
+                                    Kind::Diff,
+                                    Kind::Merge,
+                                    Kind::FolderMerge,
+                                    Kind::Csv,
+                                    Kind::Image,
+                                    Kind::Hex,
+                                    Kind::Media,
+                                    Kind::Edit,
+                                    Kind::Patch,
+                                    Kind::FindFiles,
+                                ]
+                                .into_iter()
+                                .map(|k| {
+                                    let (title, name, color) = k.info();
+                                    div()
+                                        .id(title)
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(116.))
+                                        .h(px(98.))
+                                        .rounded_lg()
+                                        .gap_3()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(t.secondary))
+                                        .child(icon(name).size(px(29.)).text_color(rgb(color)))
+                                        .child(title)
+                                        .on_click(
+                                            cx.listener(move |this, _, w, cx| {
+                                                this.choose(k, w, cx)
+                                            }),
+                                        )
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(t.muted_foreground)
+                            .child("拖入两个文件或文件夹，直接开始比较"),
+                    ),
+            )
+    }
+}
+impl Render for Desktop {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        div()
+            .id("desktop")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.background)
+            .text_color(t.foreground)
+            .text_size(px(13.))
+            .track_focus(&self.focus)
+            .on_drop(cx.listener(Self::dropped))
+            .on_action(cx.listener(|p, _: &SaveSession, w, cx| p.show_session_editor(w, cx)))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
+                windows::open_desktop(vec![], cx).detach_and_log_err(cx)
+            }))
+            .on_action(cx.listener(|p, _: &MoveTab, w, cx| p.move_tab(w, cx)))
+            .on_action(cx.listener(|p, _: &MergeWindows, w, cx| p.merge_windows(w, cx)))
+            .on_action(cx.listener(|this, _: &NewText, w, cx| this.choose(Kind::Diff, w, cx)))
+            .on_action(cx.listener(|this, _: &NewFolder, w, cx| this.choose(Kind::Dir, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenWorkspace, w, cx| this.workspace(false, w, cx)))
+            .on_action(cx.listener(|this, _: &SaveWorkspace, w, cx| this.workspace(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if let Some(i) = this.active {
+                    this.close(i, w, cx)
+                }
+            }))
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                let k = &e.keystroke;
+                if !(k.modifiers.platform || k.modifiers.control) {
+                    return;
+                }
+                match k.key.as_str() {
+                    "s" if k.modifiers.alt => this.show_session_editor(w, cx),
+                    "n" => windows::open_desktop(vec![], cx).detach_and_log_err(cx),
+                    "t" => this.select(None, w, cx),
+                    "w" => {
+                        if let Some(i) = this.active {
+                            this.close(i, w, cx)
+                        }
+                    }
+                    "o" => {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            let mut p = paths.iter().map(|v| v.to_string_lossy().into_owned());
+                            if let Some(a) = p.next() {
+                                this.open(Spec::pair(a, p.next().unwrap_or_default()), w, cx)
+                            }
+                        }
+                    }
+                    "]" | "[" if !this.tabs.is_empty() => {
+                        let n = this.tabs.len();
+                        let i =
+                            (this.active.unwrap_or(0) + if k.key == "]" { 1 } else { n - 1 }) % n;
+                        this.select(Some(i), w, cx)
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                w.prevent_default()
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .bg(chrome(cx))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(
+                        div()
+                            .id("home")
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .gap_2()
+                            .px_4()
+                            .cursor_pointer()
+                            .when(self.active.is_none(), |d| d.bg(t.background))
+                            .hover(|d| d.bg(t.accent))
+                            .child(icon("house"))
+                            .child("主页")
+                            .on_click(cx.listener(|this, _, w, cx| this.select(None, w, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("tabs")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .h_full()
+                            .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                                let p = tab.read(cx);
+                                let (_, name, color) = p.spec.kind.info();
+                                div()
+                                    .id(("tab", i))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .max_w(px(266.))
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(t.border)
+                                    .when(self.active == Some(i), |d| {
+                                        d.bg(t.background).border_t_2().border_color(rgb(0x3280e5))
+                                    })
+                                    .hover(|d| d.bg(t.accent))
+                                    .child(icon(name).text_color(rgb(color)))
+                                    .child(div().truncate().child(p.spec.title()))
+                                    .child(
+                                        div()
+                                            .id(("close", i))
+                                            .rounded_sm()
+                                            .hover(|d| d.bg(t.border))
+                                            .child(
+                                                icon(if p.dirty() { "circle-dot" } else { "x" })
+                                                    .size(px(14.)),
+                                            )
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                cx.stop_propagation();
+                                                this.close(i, w, cx)
+                                            })),
+                                    )
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.select(Some(i), w, cx)
+                                    }))
+                            })),
+                    )
+                    .child(self.window_menu(cx))
+                    .child(self.settings_menu(cx))
+                    .child(
+                        div()
+                            .id("theme")
+                            .px_3()
+                            .cursor_pointer()
+                            .child(icon(if t.is_dark() { "sun" } else { "moon" }))
+                            .on_click(cx.listener(|p, _, w, cx| p.switch_theme(w, cx))),
+                    ),
+            )
+            .when(self.session_edit && self.active.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .h(px(38.))
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .bg(chrome(cx))
+                        .child(tr("保存会话"))
+                        .child(div().w(px(320.)).child(
+                            gpui_kit::component::input::Input::new(&self.session_name).small(),
+                        ))
+                        .child(
+                            div()
+                                .id("save-session")
+                                .cursor_pointer()
+                                .child(tr("保存"))
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    let name = p.session_name.read(cx).value();
+                                    p.save_session(name.as_ref(), cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("cancel-session")
+                                .cursor_pointer()
+                                .child(tr("取消"))
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.session_edit = false;
+                                    cx.notify()
+                                })),
+                        ),
+                )
+            })
+            .child(if let Some(i) = self.active {
+                self.tabs[i].clone().into_any_element()
+            } else {
+                self.home(cx).into_any_element()
+            })
+    }
+}
+
+gpui_kit::actions!(
+    bcr,
+    [
+        Quit,
+        NewWindow,
+        MoveTab,
+        MergeWindows,
+        SaveSession,
+        ExportReport,
+        NewText,
+        NewFolder,
+        OpenWorkspace,
+        SaveWorkspace,
+        CloseTab,
+        SaveFile,
+        SaveAs,
+        FindInPage,
+        PreviousDiff,
+        NextDiff,
+        CopyLeft,
+        CopyRight,
+        RefreshView
+    ]
+);
+pub fn run(args: &GuiArgs) -> i32 {
+    let settings = settings::Settings::load();
+    settings.set_startup_options();
+    let mut specs = match initial(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bcr: {e}");
+            return 2;
+        }
+    };
+    if args.workspace.is_none() {
+        for s in &mut specs {
+            settings.apply_defaults(s)
+        }
+    }
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_global(settings);
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("f7", NextDiff, None),
+                KeyBinding::new("shift-f7", PreviousDiff, None),
+                KeyBinding::new("ctrl-shift-left", CopyLeft, None),
+                KeyBinding::new("ctrl-shift-right", CopyRight, None),
+            ]);
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([
+                KeyBinding::new("cmd-w", CloseTab, None),
+                KeyBinding::new("cmd-s", SaveFile, None),
+                KeyBinding::new("cmd-shift-s", SaveAs, None),
+                KeyBinding::new("cmd-r", RefreshView, None),
+                KeyBinding::new("cmd-f", FindInPage, None),
+            ]);
+            set_native_menus(cx);
+            cx.on_action(|_: &Quit, cx| windows::quit(cx));
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            windows::open_desktop(specs, cx).detach_and_log_err(cx);
+        });
+    0
+}
+
+fn set_native_menus(cx: &mut App) {
+    use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+    cx.set_menus([
+        Menu::new("bcr").items([MenuItem::action("退出 bcr", Quit)]),
+        Menu::new(tr("会话")).items([
+            MenuItem::action(tr("新建文本比较"), NewText),
+            MenuItem::action("新建文件夹比较", NewFolder),
+            MenuItem::separator(),
+            MenuItem::action("打开工作空间…", OpenWorkspace),
+            MenuItem::action("保存工作空间…", SaveWorkspace),
+            MenuItem::action(tr("保存会话"), SaveSession),
+            MenuItem::separator(),
+            MenuItem::action(tr("关闭标签页"), CloseTab),
+        ]),
+        Menu::new(tr("窗口")).items([
+            MenuItem::action(tr("新建窗口"), NewWindow),
+            MenuItem::action(tr("移动标签页到新窗口"), MoveTab),
+            MenuItem::action(tr("合并所有窗口"), MergeWindows),
+        ]),
+        Menu::new(tr("文件")).items([
+            MenuItem::action("保存当前文本", SaveFile),
+            MenuItem::action("文本另存为…", SaveAs),
+            MenuItem::action("重新比较", RefreshView),
+            MenuItem::action(tr("导出报告…"), ExportReport),
+        ]),
+        Menu::new("比较").items([
+            MenuItem::action(tr("上一差异"), PreviousDiff),
+            MenuItem::action(tr("下一差异"), NextDiff),
+            MenuItem::separator(),
+            MenuItem::action(tr("复制到左侧"), CopyLeft),
+            MenuItem::action(tr("复制到右侧"), CopyRight),
+            MenuItem::separator(),
+            MenuItem::action(tr("查找"), FindInPage),
+        ]),
+        Menu::new(tr("编辑")).items([
+            MenuItem::action(tr("撤销"), Undo),
+            MenuItem::action(tr("重做"), Redo),
+            MenuItem::separator(),
+            MenuItem::action(tr("剪切"), Cut),
+            MenuItem::action(tr("复制"), Copy),
+            MenuItem::action(tr("粘贴"), Paste),
+            MenuItem::action(tr("全选"), SelectAll),
+        ]),
+    ]);
+}

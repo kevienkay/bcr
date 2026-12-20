@@ -174,6 +174,7 @@ impl Table {
     }
 
     /// 克隆表格（行列操作用）
+    #[cfg(feature = "legacy-egui")]
     pub(crate) fn clone_table(&self) -> Self {
         self.clone()
     }

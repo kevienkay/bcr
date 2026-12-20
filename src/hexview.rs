@@ -55,7 +55,8 @@ pub fn ascii_byte(b: u8) -> char {
 }
 
 /// P37-1d：hex 视图字节值显示模式（BC 视图菜单）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HexValueMode {
     /// 逐字节显示（默认，xxd 风格）
     #[default]

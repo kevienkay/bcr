@@ -180,7 +180,9 @@ pub fn paint_cell(
     let syntax_segs = if show_ws {
         None
     } else {
-        syntax.map(|s| crate::highlight::highlight_line(&cell.text, s))
+        syntax.map(|s| {
+            crate::highlight::highlight_line_for_theme(&cell.text, s, ui.visuals().dark_mode)
+        })
     };
     let mut job = egui::text::LayoutJob::default();
     let mut off = 0usize; // 当前字节偏移（cell.text 内）

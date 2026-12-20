@@ -1,0 +1,1143 @@
+use super::*;
+use crate::{fsscan::Filter, sync, vfs};
+use anyhow::{bail, ensure, Result};
+
+impl Spec {
+    pub(in crate::gui) fn read_bytes(&self, side: usize) -> Result<Vec<u8>> {
+        let path = self.paths()[side];
+        let member = &self.member[side];
+        if !member.is_empty() {
+            return Ok(vfs::open(path)?.read(member)?);
+        }
+        if path.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(std::fs::read(path)?)
+    }
+
+    pub(in crate::gui) fn sync_plan(&self) -> Result<Vec<sync::SyncOp>> {
+        let [left, right] = self.paths();
+        ensure!(left != right, "同步路径必须不同");
+        if let (Ok(l), Ok(r)) = (
+            Path::new(left).canonicalize(),
+            Path::new(right).canonicalize(),
+        ) {
+            ensure!(
+                !l.starts_with(&r) && !r.starts_with(&l),
+                "同步目录不能相同或相互包含"
+            );
+        }
+        let filter = Filter::new(&self.includes, &self.excludes)?;
+        let (left, right) = (vfs::open(left)?, vfs::open(right)?);
+        sync::build_plan(
+            self.sync_mode.arg(),
+            self.compare_content.unwrap_or(true),
+            &*left,
+            &*right,
+            &filter,
+            false,
+        )
+        .map_err(anyhow::Error::msg)
+    }
+
+    fn apply_sync(&self, preview: &[sync::SyncOp], rows: &[usize]) -> Result<String> {
+        ensure!(
+            self.sync_plan()? == preview,
+            "同步计划已变化，请重新预览后执行"
+        );
+        let [left, right] = self.paths();
+        let (left, right) = (vfs::open(left)?, vfs::open(right)?);
+        let mut completed = 0;
+        let mut errors = Vec::new();
+        for &i in rows {
+            let op = &preview[i];
+            if matches!(
+                op,
+                sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. }
+            ) {
+                continue;
+            }
+            if let Some(error) = sync::execute_op(op, &*left, &*right) {
+                errors.push(format!("{} · {error}", op.rel()));
+            } else {
+                completed += 1;
+            }
+        }
+        Ok(format!(
+            "完成 {completed} 项，失败 {} 项{}",
+            errors.len(),
+            errors
+                .first()
+                .map(|e| format!(" · {e}"))
+                .unwrap_or_default()
+        ))
+    }
+}
+
+impl Page {
+    pub(super) fn execute_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading || self.grid.data.sync.is_empty() {
+            return;
+        }
+        let preview = self.grid.data.sync.clone();
+        let rows = if self.grid.selected.is_empty() {
+            (0..preview.len()).collect::<Vec<_>>()
+        } else {
+            self.grid
+                .selected
+                .iter()
+                .map(|&i| self.grid.visible[i])
+                .collect()
+        };
+        let rows = rows
+            .into_iter()
+            .filter(|&i| {
+                !matches!(
+                    preview[i],
+                    sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. }
+                )
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            self.status = "没有可执行的操作".into();
+            cx.notify();
+            return;
+        }
+        let removals = rows
+            .iter()
+            .filter(|&&i| {
+                matches!(
+                    preview[i],
+                    sync::SyncOp::Delete { .. } | sync::SyncOp::RmDir { .. }
+                )
+            })
+            .count();
+        if !confirm(&format!(
+            "{}\n{}\n{}\n执行 {} 项操作，其中删除 {removals} 项。",
+            self.spec.sync_mode.label(),
+            self.spec.left,
+            self.spec.right,
+            rows.len()
+        )) {
+            return;
+        }
+        let spec = self.spec.clone();
+        self.busy = true;
+        self.status = "正在同步…".into();
+        let job = cx.background_spawn(async move { spec.apply_sync(&preview, &rows) });
+        self.pending = Some(cx.spawn_in(w, async move |page, cx| {
+            let result = job.await;
+            let _ = page.update_in(cx, |this, w, cx| {
+                this.busy = false;
+                let status = match result {
+                    Ok(s) => s,
+                    Err(e) => format!("同步未完成 · {e}"),
+                };
+                this.reload(w, cx);
+                this.status = status;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn report(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.busy {
+            return;
+        }
+        let dialog = rfd::FileDialog::new()
+            .set_title("导出比较报告")
+            .set_file_name("bcr-report.html")
+            .add_filter("HTML", &["html"])
+            .add_filter("文本", &["txt"])
+            .add_filter("CSV", &["csv"]);
+        let Some(target) = dialog.save_file() else {
+            return;
+        };
+        match self
+            .report_content(&ext(&target.to_string_lossy()))
+            .and_then(|body| Ok(std::fs::write(&target, body)?))
+        {
+            Ok(()) => self.status = format!("已导出 {}", target.display()),
+            Err(e) => error(e),
+        }
+        cx.notify();
+    }
+
+    fn report_content(&self, format: &str) -> Result<String> {
+        let [left, right] = self.spec.paths();
+        if let Some(data) = &self.grid.data.directory {
+            return Ok(match format {
+                "csv" => crate::report::render_csv(left, right, data),
+                "txt" => crate::report::render_txt(left, right, data),
+                _ => crate::htmlreport::render_html(
+                    left,
+                    right,
+                    data,
+                    &crate::report::fmt_mtime_pub(std::time::SystemTime::now()),
+                ),
+            });
+        }
+        let rows = if self.text() {
+            let Some(model) = &self.model else {
+                bail!("没有可导出的结果");
+            };
+            ensure!(!self.stale, "请等待差异更新");
+            let texts = model
+                .text
+                .each_ref()
+                .map(|s| s.split_inclusive('\n').collect::<Vec<_>>());
+            model
+                .pairs
+                .iter()
+                .filter_map(|pair| {
+                    let tag = pair.left.map(|i| model.tags[0][i]).unwrap_or(Tag::Insert);
+                    (tag != Tag::Equal).then(|| {
+                        [pair.left, pair.right]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(side, line)| {
+                                line.map(|i| {
+                                    format!(
+                                        "{}  {}",
+                                        i + 1,
+                                        texts[side][i].trim_end_matches(['\r', '\n'])
+                                    )
+                                })
+                                .unwrap_or_default()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.grid
+                .data
+                .rows
+                .iter()
+                .filter(|r| r.tag != Tag::Equal)
+                .map(|r| r.cells.clone())
+                .collect()
+        };
+        let title = format!("{} · {}", self.spec.kind.info().0, self.spec.title());
+        let summary = if self.text() {
+            format!("{} 行差异", rows.len())
+        } else {
+            self.grid.data.summary.clone()
+        };
+        if format == "csv" {
+            return Ok(crate::csvcmp::serialize_csv(
+                &crate::csvcmp::Table {
+                    headers: vec![],
+                    rows,
+                },
+                ',',
+            ));
+        }
+        if format == "txt" {
+            return Ok(format!(
+                "{title}\n{summary}\n{left}\n{right}\n\n{}",
+                rows.iter()
+                    .map(|r| r.join("\t"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        use crate::htmlreport::escape;
+        let rows = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "<tr>{}</tr>",
+                    r.iter()
+                        .map(|s| format!("<td>{}</td>", escape(s)))
+                        .collect::<String>()
+                )
+            })
+            .collect::<String>();
+        Ok(format!("<!doctype html><meta charset=utf-8><title>{0}</title><style>body{{font:16px system-ui;margin:2rem}}table{{border-collapse:collapse;width:100%}}td{{padding:.4rem;border:1px solid #bbc3ce;white-space:pre-wrap;font:14px monospace}}tr:nth-child(even){{background:#f0f3f7}}</style><h1>{0}</h1><p>{1}</p><p>{2}<br>{3}</p><table>{rows}</table>",escape(&title),escape(&summary),escape(left),escape(right)))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EditGrid {
+    SetCell,
+    InsertRow,
+    DeleteRow,
+    InsertColumn,
+    SortRows,
+    CopyRow(usize),
+    HexReplace,
+    HexOffset,
+    HexOrder(crate::hexview::HexValueMode),
+    HexAddress,
+    CsvKey,
+    CsvColumns,
+    Clipboard,
+}
+impl Page {
+    pub(super) fn grid_edit(&mut self, op: EditGrid, cx: &mut Context<Self>) {
+        let result = self.apply_grid_edit(op, cx);
+        if let Err(e) = result {
+            self.status = e.to_string();
+        }
+        cx.notify();
+    }
+
+    fn apply_grid_edit(&mut self, op: EditGrid, cx: &mut Context<Self>) -> Result<()> {
+        use EditGrid::*;
+        let value = self.option.read(cx).value();
+        let row = self
+            .grid
+            .cursor
+            .and_then(|i| self.grid.visible.get(i).copied());
+        let side = self.side;
+        if matches!(op, HexOrder(_) | HexAddress | HexOffset | HexReplace)
+            || (matches!(op, CopyRow(_) | Clipboard) && self.spec.kind == Kind::Hex)
+        {
+            let Some(hex) = self.grid.data.hex.as_mut() else {
+                return Ok(());
+            };
+            match op {
+                HexOrder(mode) => self.spec.hex_mode = mode,
+                HexAddress => self.spec.hex_decimal = !self.spec.hex_decimal,
+                HexOffset => {
+                    let offset = value.trim();
+                    let offset = if self.spec.hex_decimal {
+                        offset.parse()?
+                    } else {
+                        usize::from_str_radix(offset.trim_start_matches("0x"), 16)?
+                    };
+                    let Some(i) = self.grid.visible.iter().position(|&i| i == offset / 16) else {
+                        bail!("该偏移不在当前列表中")
+                    };
+                    self.grid.select(i, false, false);
+                    self.grid.scroll.scroll_to_item(i, ScrollStrategy::Center);
+                    return Ok(());
+                }
+                HexReplace | CopyRow(_) => {
+                    ensure!(
+                        self.spec.member.iter().all(String::is_empty),
+                        "归档或远程条目使用只读视图"
+                    );
+                    let row = row.unwrap_or(0);
+                    let (target, bytes) = match op {
+                        CopyRow(to) => (to, hex.line(1 - to, row).to_vec()),
+                        _ => (side, formats::parse_hex(value.as_ref())?),
+                    };
+                    hex.replace_line(target, row, &bytes)?;
+                    self.modified[target] =
+                        hex.saved[target] != Some(blake3::hash(&hex.bytes[target]));
+                }
+                Clipboard => {
+                    let Some(row) = row else {
+                        bail!("请先选中一行")
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        crate::hexview::hex_values_text(hex.line(side, row), Default::default())
+                            .trim()
+                            .into(),
+                    ));
+                    return Ok(());
+                }
+                _ => unreachable!(),
+            }
+            (self.grid.data.rows, self.grid.data.summary) = hex.rows(&self.spec);
+        } else {
+            let Some(table) = self.grid.data.table.as_mut() else {
+                return Ok(());
+            };
+            let row = row.unwrap_or(0);
+            let indices = table.row_indices(row);
+            let column = |text: &str| -> Result<usize> {
+                let n = text.trim().parse::<usize>()?;
+                n.checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("列号从 1 开始"))
+            };
+            let mut changed = None;
+            match op {
+                CsvKey => {
+                    let k = value.trim();
+                    if !k.is_empty() {
+                        ensure!(
+                            table.tables.iter().all(|t| {
+                                k.parse::<usize>().map_or_else(
+                                    |_| t.headers.iter().any(|h| h == k),
+                                    |i| i < t.headers.len(),
+                                )
+                            }),
+                            "两侧必须有指定的主键列"
+                        );
+                        ensure!(
+                            table.tables.iter().all(|t| {
+                                let mut keys = std::collections::HashSet::new();
+                                t.rows.iter().all(|r| {
+                                    t.key_of(r, k)
+                                        .is_some_and(|v| !v.is_empty() && keys.insert(v))
+                                })
+                            }),
+                            "主键值不能为空或重复"
+                        );
+                    }
+                    self.spec.csv_key = (!k.is_empty()).then(|| k.to_owned());
+                }
+                CsvColumns => table.hide_equal_columns = !table.hide_equal_columns,
+                Clipboard => {
+                    let cells = if row == 0 {
+                        &table.tables[side].headers
+                    } else {
+                        let i = indices[side].ok_or_else(|| anyhow::anyhow!("当前侧没有这一行"))?;
+                        &table.tables[side].rows[i]
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(cells.join("\t")));
+                    return Ok(());
+                }
+                CopyRow(to) => {
+                    let source =
+                        indices[1 - to].ok_or_else(|| anyhow::anyhow!("源侧没有这一行"))?;
+                    let values = table.tables[1 - to].rows[source].clone();
+                    let dest = &mut table.tables[to].rows;
+                    if let Some(i) = indices[to] {
+                        dest[i] = values;
+                    } else {
+                        dest.push(values);
+                    }
+                    changed = Some(to);
+                }
+                SetCell => {
+                    let (col, text) = if let Some((_, _, col)) = self
+                        .cell
+                        .filter(|(cell_row, cell_side, _)| *cell_row == row && *cell_side == side)
+                    {
+                        (col, value.as_ref())
+                    } else {
+                        let (index, text) = value
+                            .split_once('=')
+                            .ok_or_else(|| anyhow::anyhow!("请输入 列号=新内容"))?;
+                        (column(index)?, text)
+                    };
+                    let t = &mut table.tables[side];
+                    ensure!(col < t.headers.len(), "列号超出范围");
+                    let cells = if row == 0 {
+                        &mut t.headers
+                    } else {
+                        let i = indices[side].ok_or_else(|| anyhow::anyhow!("当前侧没有这一行"))?;
+                        &mut t.rows[i]
+                    };
+                    if cells.len() <= col {
+                        cells.resize(col + 1, String::new());
+                    }
+                    cells[col] = text.to_owned();
+                    changed = Some(side);
+                }
+                InsertRow => {
+                    let t = &mut table.tables[side];
+                    let i = indices[side].unwrap_or(t.rows.len());
+                    let fields = if value.is_empty() {
+                        vec![String::new(); t.headers.len()]
+                    } else {
+                        let mut rows = crate::csvcmp::parse_csv(&value, table.delimiters[side]);
+                        ensure!(rows.len() == 1, "请输入一行表格内容");
+                        rows.remove(0)
+                    };
+                    t.rows.insert(i, fields);
+                    changed = Some(side);
+                }
+                DeleteRow => {
+                    let i = indices[side].ok_or_else(|| anyhow::anyhow!("请选择当前侧的数据行"))?;
+                    table.tables[side].rows.remove(i);
+                    changed = Some(side);
+                }
+                InsertColumn => {
+                    let t = &mut table.tables[side];
+                    let i = if let Some((n, _)) = value.split_once('=') {
+                        column(n)?
+                    } else {
+                        t.headers.len()
+                    };
+                    let name = value
+                        .split_once('=')
+                        .map_or(value.as_ref(), |(_, name)| name);
+                    ensure!(
+                        i <= t.headers.len() && !name.trim().is_empty(),
+                        "请填写有效的列名和位置"
+                    );
+                    t.headers.insert(i, name.into());
+                    for r in &mut t.rows {
+                        if r.len() < i {
+                            r.resize(i, String::new())
+                        }
+                        r.insert(i, String::new());
+                    }
+                    changed = Some(side);
+                }
+                SortRows => {
+                    let c = column(value.trim().trim_start_matches('-'))?;
+                    let t = &mut table.tables[side];
+                    ensure!(c < t.headers.len(), "无效列号");
+                    let descending = value.trim_start().starts_with('-');
+                    t.rows.sort_by(|a, b| {
+                        let order = a.get(c).cmp(&b.get(c));
+                        if descending {
+                            order.reverse()
+                        } else {
+                            order
+                        }
+                    });
+                    changed = Some(side);
+                }
+                _ => unreachable!(),
+            }
+            if let Some(side) = changed {
+                self.modified[side] = true
+            }
+            (self.grid.data.rows, self.grid.data.summary) =
+                table.rows(self.spec.csv_key.as_deref());
+            self.grid.data.table_columns = table.visible_columns();
+        }
+        self.apply_filter(cx);
+        self.cell = None;
+        if let Some(i) = row.and_then(|row| self.grid.visible.iter().position(|&i| i == row)) {
+            self.grid.select(i, false, false);
+        }
+        self.status.clear();
+        Ok(())
+    }
+
+    pub(super) fn save_grid(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
+        if self.spec.member.iter().any(|m| !m.is_empty()) || self.loading {
+            return;
+        }
+        let path = self.spec.paths()[side];
+        if !ask && !path.is_empty() && !self.modified[side] {
+            return;
+        }
+        let must_export = self
+            .grid
+            .data
+            .table
+            .as_ref()
+            .is_some_and(|t| !t.sources[side].writable);
+        let target = if ask || path.is_empty() || must_export {
+            rfd::FileDialog::new().save_file()
+        } else {
+            Some(path.into())
+        };
+        let Some(target) = target else { return };
+        let original = target == Path::new(path)
+            || (!path.is_empty()
+                && target.exists()
+                && target.canonicalize().ok() == Path::new(path).canonicalize().ok());
+        let result = if let Some(hex) = self.grid.data.hex.as_mut() {
+            formats::write_hex(hex, side, &target, original)
+        } else if let Some(table) = self.grid.data.table.as_mut() {
+            let value = if self.modified[side] {
+                table.serialize(side)
+            } else {
+                table.sources[side].file.text.clone()
+            };
+            table.sources[side].save(&target, value, original)
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let path = target.to_string_lossy().into_owned();
+                if side == 0 {
+                    self.spec.left = path
+                } else {
+                    self.spec.right = path
+                }
+                self.modified[side] = false;
+                self.status = format!("已保存 {}", target.display());
+            }
+            Err(e) => error(e),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn update_image(
+        &mut self,
+        edit: impl FnOnce(&mut formats::ImageOptions) -> Result<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading || self.busy {
+            return;
+        }
+        let Some(picture) = self.grid.data.picture.clone() else {
+            return;
+        };
+        let mut options = self.spec.image.clone();
+        if let Err(e) = edit(&mut options) {
+            self.status = e.to_string();
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        let render = options.clone();
+        let job = cx.background_spawn(async move { picture.render(&render) });
+        self.pending = Some(cx.spawn_in(w, async move |page, cx| {
+            let result = job.await;
+            let _ = page.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok((images, summary)) => {
+                        this.spec.image = options;
+                        this.grid.data.images = images;
+                        this.grid.data.summary = summary;
+                        this.status.clear();
+                    }
+                    Err(e) => this.status = e.to_string(),
+                }
+                cx.notify()
+            });
+        }));
+        cx.notify()
+    }
+}
+
+impl Page {
+    pub(super) fn restore_merge(&mut self, redo: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.grid.restore_merge(redo) {
+            self.modified[0] = self.grid.merge_dirty();
+            self.update_merge_preview(w, cx);
+            self.status.clear();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn update_merge_preview(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((text, _)) = self.grid.data.merge_text(&self.spec) {
+            self.output.update(cx, |s, cx| s.set_value(text, w, cx))
+        }
+    }
+
+    pub(super) fn save_merge(&mut self, cx: &mut Context<Self>) {
+        let Some((text, unresolved)) = self.grid.data.merge_text(&self.spec) else {
+            return;
+        };
+        if unresolved > 0 && !confirm(&format!("还有 {unresolved} 处冲突。保存带冲突标记的结果？"))
+        {
+            return;
+        }
+        let name = Path::new(&self.spec.out)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("merged.txt");
+        let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() else {
+            return;
+        };
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.spec.out = path.to_string_lossy().into_owned();
+                self.grid.mark_merge_saved();
+                self.modified = [false; 2];
+                self.status = "合并结果已保存".into()
+            }
+            Err(e) => error(e),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn waveform(&self, border: Hsla) -> Div {
+        div()
+            .flex()
+            .h(px(130.))
+            .border_t_1()
+            .border_color(border)
+            .children(self.grid.data.audio.each_ref().into_iter().enumerate().map(
+                |(side, points)| {
+                    let points = points.clone();
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .border_r_1()
+                        .border_color(border)
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, w, _| {
+                                    if points.is_empty() {
+                                        return;
+                                    }
+                                    let step = bounds.size.width / points.len() as f32;
+                                    let middle = bounds.origin.y + bounds.size.height / 2.;
+                                    let color = rgb(if side == 0 { 0x387bd5 } else { 0x1a9b85 });
+                                    for (i, &(low, high)) in points.iter().enumerate() {
+                                        let y = middle
+                                            - bounds.size.height * 0.44 * high.clamp(-1., 1.);
+                                        let height =
+                                            (bounds.size.height * 0.44 * (high - low)).max(px(1.));
+                                        w.paint_quad(fill(
+                                            Bounds::new(
+                                                point(bounds.origin.x + step * i as f32, y),
+                                                size(step.max(px(1.)), height),
+                                            ),
+                                            color,
+                                        ));
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        )
+                },
+            ))
+    }
+}
+
+impl Page {
+    pub(super) fn text_operation(
+        &mut self,
+        command: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading || self.model.is_none() {
+            return;
+        }
+        let editor = self.editors[self.side].clone();
+        if matches!(command, 0 | 2..=6) && (!self.editable() || self.locked) {
+            return;
+        }
+        match command {
+            0 => {
+                let query = self.search.read(cx).value();
+                if query.is_empty() {
+                    self.status = tr("请先填写查找内容").into();
+                    cx.notify();
+                    return;
+                }
+                let text = editor.read(cx).value();
+                let n = text.matches(query.as_ref()).count();
+                let updated =
+                    text.replace(query.as_ref(), self.replacement.read(cx).value().as_ref());
+                self.replace_document(&editor, updated, w, cx);
+                self.status = format!("替换 {n} 项");
+            }
+            1 => {
+                let selected = editor.read(cx).selected_value();
+                if selected.is_empty() {
+                    return;
+                }
+                if !self.find {
+                    self.toggle_search(w, cx)
+                }
+                self.search.update(cx, |s, cx| s.set_value(selected, w, cx));
+            }
+            2 => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|p| p.text()) {
+                    if !self.modified[self.side] || confirm(tr("用剪贴板内容替换未保存的文本？"))
+                    {
+                        self.replace_document(&editor, text, w, cx);
+                    }
+                }
+            }
+            3..=6 => {
+                use crate::textops::{convert_content, ConvertMode::*};
+                let mode = [ToLf, ToCrlf, Trim, TabsToSpaces][command - 3];
+                let updated = convert_content(editor.read(cx).value().as_ref(), mode);
+                self.replace_document(&editor, updated, w, cx);
+            }
+            7 => {
+                self.line_numbers = !self.line_numbers;
+                for e in &self.editors {
+                    e.update(cx, |s, cx| s.set_line_number(self.line_numbers, w, cx))
+                }
+                self.refresh_alignment_next_frame(w, cx)
+            }
+            8 => {
+                self.show_space = !self.show_space;
+                for e in &self.editors {
+                    e.update(cx, |s, cx| s.set_show_whitespaces(self.show_space, w, cx))
+                }
+            }
+            9 => {
+                self.show_syntax = !self.show_syntax;
+                for (side, e) in self.editors.iter().enumerate() {
+                    let member = &self.spec.member[side];
+                    let suffix = ext(if member.is_empty() {
+                        self.spec.paths()[side]
+                    } else {
+                        member
+                    });
+                    let language = if self.show_syntax {
+                        match suffix.as_str() {
+                            "rs" => "rust",
+                            "py" => "python",
+                            "ts" => "typescript",
+                            "js" => "javascript",
+                            "md" => "markdown",
+                            v => v,
+                        }
+                    } else {
+                        "text"
+                    };
+                    e.update(cx, |s, cx| s.set_highlighter(language.to_owned(), cx));
+                }
+            }
+            10 => self.show_info = !self.show_info,
+            11 => {
+                if self.spec.kind != Kind::Edit {
+                    self.vertical = !self.vertical;
+                    self.refresh_alignment_next_frame(w, cx)
+                }
+            }
+            12 => self.locked = !self.locked,
+            13 => self.bookmarks[self.side] = Some(editor.read(cx).cursor_position()),
+            14 => {
+                if let Some(pos) = self.bookmarks[self.side] {
+                    editor.update(cx, |s, cx| s.set_cursor_position(pos, w, cx))
+                }
+            }
+            15 => self.bookmarks = [None; 2],
+            16 if self.spec.kind == Kind::Diff => {
+                let line = editor.read(cx).cursor_position().line as usize;
+                if let Some((side, first)) = self
+                    .anchor_start
+                    .take()
+                    .filter(|(side, _)| *side != self.side)
+                {
+                    let candidate = if side == 0 {
+                        [first, line]
+                    } else {
+                        [line, first]
+                    };
+                    let Some(model) = &self.model else { return };
+                    let in_range = (0..2).all(|i| candidate[i] < model.tags[i].len());
+                    let ordered = self.anchors.iter().all(|other| {
+                        (candidate[0] < other[0] && candidate[1] < other[1])
+                            || (candidate[0] > other[0] && candidate[1] > other[1])
+                    });
+                    if in_range && ordered {
+                        self.anchors.push(candidate);
+                        self.anchors.sort_unstable();
+                        self.recompare(false, w, cx)
+                    } else {
+                        self.status = tr("对齐行超出范围或与已有对齐交叉").into()
+                    }
+                } else {
+                    self.anchor_start = Some((self.side, line));
+                    self.status = tr("请选择另一侧的对齐行").into();
+                }
+            }
+            17 if self.spec.kind == Kind::Diff => {
+                self.anchors.clear();
+                self.anchor_start = None;
+                self.recompare(false, w, cx);
+            }
+            18 if self.spec.kind == Kind::Diff && !self.stale => {
+                let (Some(index), Some(model)) = (self.current, &self.model) else {
+                    return;
+                };
+                let block = &model.changes[index];
+                let [left, right] =
+                    [0, 1].map(|side| model.text[side][block.bytes[side].clone()].to_owned());
+                let mut spec = Spec {
+                    kind: Kind::Diff,
+                    ..Default::default()
+                };
+                spec.initial_text = Some([left, right]);
+                cx.emit(spec);
+            }
+            19 | 20 if self.spec.kind == Kind::Diff => {
+                if command == 19 {
+                    self.spec.opts.ignore_trailing = !self.spec.opts.ignore_trailing;
+                } else {
+                    self.spec.opts.ignore_crlf = !self.spec.opts.ignore_crlf;
+                }
+                self.recompare(false, w, cx);
+            }
+            21 => {
+                let current = Path::new(self.spec.paths()[self.side]);
+                let left = current
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|v| v.display().to_string())
+                    .unwrap_or_default();
+                cx.emit(Spec {
+                    kind: Kind::FindFiles,
+                    left,
+                    needle: self.search.read(cx).value().to_string(),
+                    ..Default::default()
+                });
+            }
+            22 | 23
+                if self.spec.kind == Kind::Diff
+                    && !self.locked
+                    && self.editable()
+                    && !self.stale =>
+            {
+                let model = self.model.as_ref().unwrap();
+                let line = editor.read(cx).cursor_position().line as usize;
+                let Some(pair) = model.pairs.iter().find(|p| {
+                    if self.side == 0 {
+                        p.left == Some(line)
+                    } else {
+                        p.right == Some(line)
+                    }
+                }) else {
+                    return;
+                };
+                let dest = command - 22;
+                let rows = [pair.left, pair.right];
+                let (Some(from), Some(to)) = (rows[1 - dest], rows[dest]) else {
+                    self.status = "请使用差异块复制处理增删行".into();
+                    cx.notify();
+                    return;
+                };
+                let target = self.editors[dest].clone();
+                let replacement = model.text[1 - dest]
+                    .split_inclusive('\n')
+                    .nth(from)
+                    .unwrap_or_default();
+                target.update(cx, |s, cx| {
+                    let content = s.text();
+                    let start = content.line_start_offset(to);
+                    let end = if to + 1 < content.lines_len() {
+                        content.line_start_offset(to + 1)
+                    } else {
+                        content.len()
+                    };
+                    s.set_selected_range(start..end, cx);
+                    s.replace(replacement.to_owned(), w, cx);
+                });
+                self.changed(dest, w, cx);
+            }
+
+            _ => {}
+        }
+        cx.notify()
+    }
+
+    fn replace_document(
+        &mut self,
+        editor: &Entity<EditorState>,
+        updated: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if editor.read(cx).text() == updated.as_str() {
+            return;
+        }
+        editor.update(cx, |s, cx| s.replace_all(updated, w, cx));
+        self.changed(self.side, w, cx);
+    }
+}
+
+impl Page {
+    pub(super) fn directory_navigation(
+        &mut self,
+        cmd: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let current = [self.spec.left.clone(), self.spec.right.clone()];
+        let paths = match cmd {
+            0 => {
+                let Some(p) = self.directory_back.pop() else {
+                    return;
+                };
+                self.directory_forward.push(current);
+                p
+            }
+            1 => {
+                let Some(p) = self.directory_forward.pop() else {
+                    return;
+                };
+                self.directory_back.push(current);
+                p
+            }
+            _ => {
+                if self.spec.paths().iter().any(|p| !Path::new(p).is_dir()) {
+                    return;
+                }
+                let [l, r] = self.spec.paths().map(|v| {
+                    Path::new(v)
+                        .canonicalize()
+                        .ok()
+                        .and_then(|p| p.parent().map(|p| p.display().to_string()))
+                });
+                let (Some(l), Some(r)) = (l, r) else { return };
+                self.directory_back.push(current);
+                self.directory_forward.clear();
+                [l, r]
+            }
+        };
+        [self.spec.left, self.spec.right] = paths;
+        self.reload(w, cx)
+    }
+
+    pub(super) fn directory_selection(&mut self, cmd: usize, cx: &mut Context<Self>) {
+        self.grid.selected = match cmd {
+            0 => (0..self.grid.visible.len())
+                .filter(|i| !self.grid.selected.contains(i))
+                .collect(),
+            1 => self
+                .grid
+                .visible
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| matches!(self.grid.data.rows[**i].tag, Tag::Insert | Tag::Delete))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Default::default(),
+        };
+        cx.notify();
+    }
+}
+
+impl Page {
+    pub(super) fn execute_folder_merge(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.grid.data.plan.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        if !confirm(&format!(
+            "将 {} 项操作写入空目录 {}？",
+            plan.len(),
+            self.spec.out
+        )) {
+            return;
+        }
+        let (spec, preview) = (self.spec.clone(), plan.clone());
+        self.run_disk_job(w, cx, "正在合并…", false, move || {
+            let filter = Filter::new(&spec.includes, &spec.excludes)?;
+            let plan = crate::merge3::build_merge3_plan(
+                &*vfs::open(&spec.base)?,
+                &*vfs::open(&spec.left)?,
+                &*vfs::open(&spec.right)?,
+                &filter,
+                true,
+            )?
+            .0;
+            ensure!(plan == preview, "文件夹合并计划已变化，请重新比较");
+            let n = Data::execute(&spec, &plan)?;
+            Ok(format!("已保存合并结果 · {n} 项冲突"))
+        });
+    }
+    pub(super) fn directory_mutation(
+        &mut self,
+        cmd: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let entries = self
+            .grid
+            .selected
+            .iter()
+            .filter_map(|&i| self.grid.data.rows[self.grid.visible[i]].file.as_ref());
+        if cmd == 0 {
+            for file in entries {
+                let escaped = file
+                    .rel
+                    .replace('[', "[[]")
+                    .replace('*', "[*]")
+                    .replace('?', "[?]");
+                if !self.spec.excludes.contains(&escaped) {
+                    self.spec.excludes.push(escaped);
+                }
+            }
+            self.reload(w, cx);
+            return;
+        }
+        let side = cmd - 1;
+        let path = self.spec.paths()[side].to_owned();
+        let rels = entries
+            .filter_map(|f| {
+                if side == 0 {
+                    f.left.as_ref().map(|_| f.rel.clone())
+                } else {
+                    f.moved_to
+                        .clone()
+                        .or_else(|| f.right.as_ref().map(|_| f.rel.clone()))
+                }
+            })
+            .collect::<Vec<_>>();
+        if rels.is_empty() || !confirm(&format!("从 {path} 删除选中的 {} 个文件？", rels.len()))
+        {
+            return;
+        }
+        self.run_disk_job(w, cx, "正在删除…", true, move || {
+            let backend = vfs::open(&path)?;
+            let mut errors = Vec::new();
+            for rel in &rels {
+                if let Err(e) = backend.delete(rel) {
+                    errors.push(format!("{rel} · {e}"))
+                }
+            }
+            Ok(format!(
+                "已删除 {} 个文件，失败 {} 个{}",
+                rels.len() - errors.len(),
+                errors.len(),
+                errors
+                    .first()
+                    .map(|v| format!(" · {v}"))
+                    .unwrap_or_default()
+            ))
+        });
+    }
+
+    fn run_disk_job(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        status: &str,
+        reload: bool,
+        f: impl FnOnce() -> Result<String> + Send + 'static,
+    ) {
+        self.busy = true;
+        self.status = status.into();
+        let job = cx.background_spawn(async move { f() });
+        self.pending = Some(cx.spawn_in(w, async move |page, cx| {
+            let result = job.await;
+            let _ = page.update_in(cx, |p, w, cx| {
+                p.busy = false;
+                if reload {
+                    p.reload(w, cx);
+                }
+                p.status = result.unwrap_or_else(|e| format!("操作失败 · {e}"));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spec;
+    use crate::sync::SyncOp;
+
+    #[test]
+    fn sync_rejects_obsolete_preview_and_executes_only_selected_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|n| tmp.path().join(n));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(a.join("first"), b"l").unwrap();
+        let spec = Spec {
+            left: a.to_string_lossy().into_owned(),
+            right: b.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let old = spec.sync_plan().unwrap();
+        std::fs::write(a.join("second"), b"x").unwrap();
+        assert!(spec.apply_sync(&old, &[0]).is_err());
+        assert!(!b.join("first").exists());
+        let plan = spec.sync_plan().unwrap();
+        let target = plan
+            .iter()
+            .position(|p| matches!(p,SyncOp::Copy{rel,..} if rel=="second"))
+            .unwrap();
+        spec.apply_sync(&plan, &[target]).unwrap();
+        assert_eq!(std::fs::read(b.join("second")).unwrap(), b"x");
+        assert!(!b.join("first").exists());
+    }
+}

@@ -1,0 +1,50 @@
+{
+  "schema": "bcr-gpui-probe.v1",
+  "gpui": "0.3.0",
+  "kit": "1.0.0",
+  "profile": "release",
+  "scenario": "180 scroll + 12 longest-line + 48 seek frames after 30 warmup frames",
+  "scroll_driver": "immediate editor viewport API; native wheel dispatch is tested separately",
+  "recorded_at_unix": 1797697491,
+  "highlight": false,
+  "soft_wrap": false,
+  "source_lines": [
+    10001,
+    9996
+  ],
+  "source_bytes": [
+    639614,
+    640728
+  ],
+  "aligned_rows": 10098,
+  "longest_line_bytes": [
+    9613,
+    14413
+  ],
+  "engine_subprocess_ms": 16.171666000000002,
+  "adapter_ms": 0.237875,
+  "editor_install_ms": 2.27475,
+  "load_to_install_ms": 64.20208400000001,
+  "benchmark_elapsed_ms": 4000.168083,
+  "viewport_logical": [
+    1440.0,
+    900.0
+  ],
+  "scale_factor": 1.0,
+  "draw_samples": 240,
+  "draw_cpu_p50_ms": 2.861055,
+  "draw_cpu_p95_ms": 4.718591,
+  "draw_cpu_p99_ms": 5.226495,
+  "draw_cpu_max_ms": 15.081471,
+  "present_interval_p95_ms": 17.481727,
+  "dirty_to_present_p95_ms": 5.062655,
+  "frame_callback_interval_p95_ms": 16.684833,
+  "max_sync_error_px": 0.0,
+  "max_visible_rows_per_editor": 39,
+  "rss_kib": 135888,
+  "limitations": [
+    "GPU completion and physical input-to-photon latency are not measured",
+    "one macOS machine; Windows and Linux not measured",
+    "subprocess IPC is included in engine timing"
+  ]
+}

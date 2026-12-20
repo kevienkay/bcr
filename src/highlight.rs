@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 
 /// 默认主题名（syntect 内置）
 const DEFAULT_THEME: &str = "base16-ocean.dark";
+#[cfg(any(test, feature = "legacy-egui"))]
+const LIGHT_THEME: &str = "InspiredGitHub";
 
 static SYNTAXES: OnceLock<syntect::parsing::SyntaxSet> = OnceLock::new();
 static THEMES: OnceLock<syntect::highlighting::ThemeSet> = OnceLock::new();
@@ -55,7 +57,30 @@ pub fn highlight_line(
     line: &str,
     syntax: &syntect::parsing::SyntaxReference,
 ) -> Vec<(usize, usize, (u8, u8, u8))> {
-    let mut hl = syntect::easy::HighlightLines::new(syntax, theme());
+    highlight_with_theme(line, syntax, theme())
+}
+
+/// GUI 根据当前背景选取语法配色，避免浅色视图使用深色主题的浅色文字。
+#[cfg(any(test, feature = "legacy-egui"))]
+pub fn highlight_line_for_theme(
+    line: &str,
+    syntax: &syntect::parsing::SyntaxReference,
+    dark: bool,
+) -> Vec<(usize, usize, (u8, u8, u8))> {
+    let selected = if dark {
+        theme()
+    } else {
+        themes().themes.get(LIGHT_THEME).unwrap_or_else(|| theme())
+    };
+    highlight_with_theme(line, syntax, selected)
+}
+
+fn highlight_with_theme(
+    line: &str,
+    syntax: &syntect::parsing::SyntaxReference,
+    selected: &syntect::highlighting::Theme,
+) -> Vec<(usize, usize, (u8, u8, u8))> {
+    let mut hl = syntect::easy::HighlightLines::new(syntax, selected);
     let Ok(ranges) = hl.highlight_line(line, syntaxes()) else {
         return Vec::new();
     };
@@ -122,5 +147,38 @@ mod tests {
     fn theme_available() {
         // 显示名与键名不同（Base16 Ocean Dark / base16-ocean.dark），断言非空即可
         assert!(theme().name.as_deref().is_some_and(|n| !n.is_empty()));
+    }
+
+    #[test]
+    fn light_body_text_is_readable_on_diff_backgrounds() {
+        let syntax = syntaxes().find_syntax_plain_text();
+        let colors = highlight_line_for_theme("正文 body text", syntax, false);
+        assert!(!colors.is_empty());
+        let luminance = |rgb: (u8, u8, u8)| {
+            let channel = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(rgb.0) + 0.7152 * channel(rgb.1) + 0.0722 * channel(rgb.2)
+        };
+        for (_, _, foreground) in colors {
+            for background in [
+                (255, 255, 255),
+                (253, 224, 223),
+                (204, 225, 216),
+                (251, 240, 200),
+            ] {
+                let contrast = (luminance(background) + 0.05) / (luminance(foreground) + 0.05);
+                assert!(contrast >= 4.5, "正文在差异底色上对比度不足: {contrast:.2}");
+            }
+        }
+        assert_eq!(
+            highlight_line_for_theme("正文 body text", syntax, true),
+            highlight_line("正文 body text", syntax)
+        );
     }
 }
