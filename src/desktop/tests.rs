@@ -972,3 +972,50 @@ fn new_pairs_receive_defaults_while_restored_specs_remain_unchanged(cx: &mut Tes
     });
     settle(cx, handle);
 }
+
+#[gpui_kit::test]
+fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestAppContext) {
+    use super::Desktop;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("a.txt"), dir.path().join("b.txt")];
+    for (i, p) in paths.iter().enumerate() {
+        std::fs::write(p, i.to_string()).unwrap();
+    }
+    cx.update(gpui_kit::init);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1000.), px(720.)), |w, cx| {
+        let d = cx.new(|cx| Desktop::new(vec![], w, cx));
+        desktop = Some(d.clone());
+        Root::new(d, w, cx)
+    });
+    let desktop = desktop.unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        desktop.update(cx, |d, cx| {
+            d.open_files(w, cx);
+            assert!(d.tabs.is_empty());
+            d.open_files(w, cx);
+        })
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple && !options.directories);
+        Some(paths.to_vec())
+    });
+    settle(cx, handle);
+    assert!(!cx.did_prompt_for_paths());
+    cx.update_window(handle.into(), |_, w, cx| {
+        desktop.update(cx, |d, cx| {
+            assert_eq!(d.tabs.len(), 1);
+            assert_eq!(d.tabs[0].read(cx).model.as_ref().unwrap().changes.len(), 1);
+            d.open_files(w, cx);
+        })
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| None);
+    settle(cx, handle);
+    desktop.read_with(cx, |d, _| {
+        assert!(!d.choosing);
+        assert_eq!(d.tabs.len(), 1);
+    });
+}

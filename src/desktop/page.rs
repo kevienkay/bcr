@@ -75,6 +75,7 @@ pub(super) struct Page {
     side: usize,
     modified: [bool; 2],
     loading: bool,
+    picking: bool,
     stale: bool,
     wrap: bool,
     status: String,
@@ -222,6 +223,7 @@ impl Page {
             side: 0,
             modified: [false; 2],
             loading: false,
+            picking: false,
             stale: false,
             wrap: false,
             status: String::new(),
@@ -834,33 +836,62 @@ impl Page {
         cx.notify()
     }
     fn pick_side(&mut self, side: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.picking {
             return;
         }
-        let Some(p) = pick(
+        self.picking = true;
+        let response = pick(
             matches!(self.spec.kind, Kind::Dir | Kind::Sync | Kind::FindFiles),
             "选择路径",
-        ) else {
-            return;
-        };
-        if self.dirty() && !confirm("重新打开将放弃未保存的修改。继续？") {
-            return;
-        }
+            cx,
+        );
+        cx.spawn_in(w, async move |owner, cx| {
+            let selected = response.await;
+            // Ask after selection, so cancel leaves both buffers and paths intact.
+            let Ok(dirty) = owner.update(cx, |p, _| p.dirty()) else {
+                return;
+            };
+            let mut accepted = true;
+            if selected.is_some() && dirty {
+                let Ok(prompt) = cx.update(|w, cx| {
+                    w.prompt(
+                        PromptLevel::Warning,
+                        "重新打开将放弃未保存的修改。继续？",
+                        None,
+                        &["取消", "继续"],
+                        cx,
+                    )
+                }) else {
+                    return;
+                };
+                accepted = prompt.await.ok() == Some(1);
+            }
+            let _ = owner.update_in(cx, |p, w, cx| {
+                p.picking = false;
+                if p.busy || !accepted {
+                    return;
+                }
+                let Some(path) = selected else { return };
+                p.set_side_path(side, path, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn set_side_path(&mut self, side: usize, path: String, w: &mut Window, cx: &mut Context<Self>) {
         if self.spec.kind == Kind::Dir {
             self.directory_back
                 .push([self.spec.left.clone(), self.spec.right.clone()]);
             self.directory_forward.clear();
         }
         if side == 0 {
-            self.spec.left = p
+            self.spec.left = path
         } else {
-            self.spec.right = p
+            self.spec.right = path
         }
         self.spec.member[side].clear();
-        if !self.spec.left.is_empty() || !self.spec.right.is_empty() {
-            self.spec.initial_text = None;
-        }
-        self.reload(w, cx)
+        self.spec.initial_text = None;
+        self.reload(w, cx);
     }
     fn open_row(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(&index) = self.grid.visible.get(i) else {
@@ -1076,5 +1107,98 @@ mod grid_tests {
             assert_eq!(page.read(cx).grid.selected.len(), 2);
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod file_prompt_tests {
+    use super::{Page, Spec};
+    use gpui_kit::{base::Root, test::TestWindowExt};
+    use gpui_kit::{px, size, AppContext, TestAppContext, WindowHandle};
+
+    fn settle(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+        cx.run_until_parked();
+        for _ in 0..4 {
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.simulate_next_frame(cx);
+                w.render_frame(cx)
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn importing_both_sides_and_cancelling_preserves_loaded_text(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let folder = tempfile::tempdir().unwrap();
+        let paths = [folder.path().join("左.txt"), folder.path().join("右.txt")];
+        std::fs::write(&paths[0], "旧值\n尾\n").unwrap();
+        std::fs::write(&paths[1], "新值🦀\n尾\n").unwrap();
+        let mut page = None;
+        let handle = cx.open_window(size(px(1000.), px(720.)), |w, cx| {
+            let p = cx.new(|cx| Page::new(Spec::default(), w, cx));
+            page = Some(p.clone());
+            Root::new(p, w, cx)
+        });
+        let page = page.unwrap();
+        settle(cx, handle);
+        for (side, path) in paths.iter().enumerate() {
+            cx.update_window(handle.into(), |_, w, cx| {
+                page.update(cx, |p, cx| p.pick_side(side, w, cx))
+            })
+            .unwrap();
+            assert!(cx.did_prompt_for_paths());
+            // A second click must not open another panel while the first is pending.
+            cx.update_window(handle.into(), |_, w, cx| {
+                page.update(cx, |p, cx| p.pick_side(side, w, cx))
+            })
+            .unwrap();
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.files && !options.directories && !options.multiple);
+                Some(vec![path.clone()])
+            });
+            settle(cx, handle);
+            assert!(!cx.did_prompt_for_paths());
+        }
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert_eq!(page.read(cx).model.as_ref().unwrap().changes.len(), 1);
+            assert_eq!(
+                page.read(cx).editors[1].read(cx).value().as_ref(),
+                "新值🦀\n尾\n"
+            );
+            page.update(cx, |p, cx| p.pick_side(0, w, cx));
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| None);
+        settle(cx, handle);
+        page.read_with(cx, |p, cx| {
+            assert!(!p.picking);
+            assert_eq!(p.spec.left, paths[0].to_string_lossy());
+            assert_eq!(p.editors[0].read(cx).value().as_ref(), "旧值\n尾\n");
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            page.update(cx, |p, cx| {
+                p.editors[0].update(cx, |e, cx| e.replace_all("未保存的编辑", w, cx));
+                p.changed(0, w, cx);
+            })
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle.into(), |_, w, cx| {
+            page.update(cx, |p, cx| p.pick_side(0, w, cx))
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![paths[1].clone()]));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("取消");
+        settle(cx, handle);
+        page.read_with(cx, |p, cx| {
+            assert!(!p.picking);
+            assert!(p.dirty());
+            assert_eq!(p.spec.left, paths[0].to_string_lossy());
+            assert_eq!(p.editors[0].read(cx).value().as_ref(), "未保存的编辑");
+        });
     }
 }

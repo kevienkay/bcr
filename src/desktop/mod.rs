@@ -285,10 +285,23 @@ fn error(message: impl ToString) {
         .set_level(rfd::MessageLevel::Error)
         .show();
 }
-fn pick(dir: bool, name: &str) -> Option<String> {
-    let d = rfd::FileDialog::new().set_title(name);
-    let p = if dir { d.pick_folder() } else { d.pick_file() }?;
-    Some(p.to_string_lossy().into_owned())
+// Native panels must return to GPUI before AppKit processes callbacks. A
+// synchronous runModal loop re-enters App while its mutable borrow is held.
+fn pick(dir: bool, name: &str, cx: &mut App) -> Task<Option<String>> {
+    let response = cx.prompt_for_paths(PathPromptOptions {
+        files: !dir,
+        directories: dir,
+        multiple: false,
+        prompt: Some(name.to_owned().into()),
+    });
+    cx.spawn(async move |_| match response.await {
+        Ok(Ok(Some(paths))) => paths.first().map(|p| p.to_string_lossy().into_owned()),
+        Ok(Ok(None)) => None,
+        result => {
+            eprintln!("bcr: path prompt failed: {result:?}");
+            None
+        }
+    })
 }
 
 struct Desktop {
@@ -298,6 +311,7 @@ struct Desktop {
     sessions: Vec<(String, Spec)>,
     session_name: Entity<gpui_kit::component::input::InputState>,
     session_edit: bool,
+    choosing: bool,
 }
 impl Desktop {
     fn new(specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -314,6 +328,7 @@ impl Desktop {
             sessions,
             session_name,
             session_edit: false,
+            choosing: false,
         };
         for s in specs {
             this.open(s, window, cx);
@@ -483,37 +498,78 @@ impl Desktop {
             settings.apply_defaults(&mut s);
         }
 
-        match k {
-            Kind::Edit | Kind::Patch => {
-                let Some(path) = pick(false, k.info().0) else {
-                    return;
-                };
-                s.left = path
-            }
-            Kind::Merge | Kind::FolderMerge => {
-                let dir = k == Kind::FolderMerge;
-                let Some(b) = pick(dir, "选择共同祖先") else {
-                    return;
-                };
-                let Some(l) = pick(dir, "选择左侧") else {
-                    return;
-                };
-                let Some(r) = pick(dir, "选择右侧") else {
-                    return;
-                };
-                s.base = b;
-                s.left = l;
-                s.right = r;
-                if dir {
-                    let Some(o) = pick(true, "选择输出目录") else {
-                        return;
-                    };
-                    s.out = o
-                }
-            }
-            _ => {}
+        if !matches!(
+            k,
+            Kind::Edit | Kind::Patch | Kind::Merge | Kind::FolderMerge
+        ) {
+            self.open(s, w, cx);
+            return;
         }
-        self.open(s, w, cx)
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        cx.spawn_in(w, async move |owner, cx| {
+            let mut paths = Vec::new();
+            let titles = match k {
+                Kind::Edit | Kind::Patch => vec![k.info().0],
+                Kind::FolderMerge => vec!["选择共同祖先", "选择左侧", "选择右侧", "选择输出目录"],
+                _ => vec!["选择共同祖先", "选择左侧", "选择右侧"],
+            };
+            for title in &titles {
+                let Ok(prompt) = cx.update(|_, cx| pick(k == Kind::FolderMerge, title, cx)) else {
+                    return;
+                };
+                let Some(path) = prompt.await else { break };
+                paths.push(path);
+            }
+            let _ = owner.update_in(cx, |this, w, cx| {
+                this.choosing = false;
+                if paths.len() != titles.len() {
+                    return;
+                }
+                if matches!(k, Kind::Edit | Kind::Patch) {
+                    s.left = paths.remove(0);
+                } else {
+                    s.base = paths[0].clone();
+                    s.left = paths[1].clone();
+                    s.right = paths[2].clone();
+                    s.out = paths.get(3).cloned().unwrap_or_default();
+                }
+                this.open(s, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing {
+            return;
+        }
+        self.choosing = true;
+        let response = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let result = response.await;
+            let _ = owner.update_in(cx, |this, w, cx| {
+                this.choosing = false;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        let mut paths = paths.into_iter().map(|p| p.to_string_lossy().into_owned());
+                        if let Some(a) = paths.next() {
+                            this.open_pair(a, paths.next().unwrap_or_default(), w, cx)
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    e => eprintln!("bcr: path prompt failed: {e:?}"),
+                }
+            });
+        })
+        .detach();
     }
     fn open_pair(&mut self, left: String, right: String, w: &mut Window, cx: &mut Context<Self>) {
         let mut spec = Spec::pair(left, right);
@@ -786,14 +842,7 @@ impl Render for Desktop {
                             this.close(i, w, cx)
                         }
                     }
-                    "o" => {
-                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                            let mut p = paths.iter().map(|v| v.to_string_lossy().into_owned());
-                            if let Some(a) = p.next() {
-                                this.open_pair(a, p.next().unwrap_or_default(), w, cx)
-                            }
-                        }
-                    }
+                    "o" => this.open_files(w, cx),
                     "]" | "[" if !this.tabs.is_empty() => {
                         let n = this.tabs.len();
                         let i =
