@@ -128,13 +128,29 @@ impl Desktop {
             .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
             .child(icon(name).text_color(rgb(color)))
             .child(div().min_w_0().truncate().child(title))
+            .when(dirty, |d| {
+                d.child(
+                    div()
+                        .id(("tab-dirty", i))
+                        .test_support()
+                        .flex_shrink_0()
+                        .child(icon("circle-dot").size(px(10.))),
+                )
+            })
             .child(
                 div()
                     .id(("close", i))
                     .test_support()
+                    .role(Role::Button)
+                    .aria_label(tr("关闭标签页"))
+                    .size(px(20.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
                     .rounded_sm()
                     .hover(|d| d.bg(t.border))
-                    .child(icon(if dirty { "circle-dot" } else { "x" }).size(px(14.)))
+                    .child(icon("x").size(px(14.)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
                         this.close(i, w, cx)

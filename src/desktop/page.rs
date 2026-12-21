@@ -1325,7 +1325,8 @@ mod grid_tests {
 
 #[cfg(test)]
 mod file_prompt_tests {
-    use super::{Page, Spec};
+    use super::Spec;
+    use crate::gui::Desktop;
     use gpui_kit::{base::Root, test::TestWindowExt};
     use gpui_kit::{px, size, AppContext, TestAppContext, WindowHandle};
 
@@ -1345,16 +1346,21 @@ mod file_prompt_tests {
     fn importing_both_sides_and_cancelling_preserves_loaded_text(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let folder = tempfile::tempdir().unwrap();
-        let paths = [folder.path().join("左.txt"), folder.path().join("右.txt")];
+        let paths = ["left-", "right-"].map(|name| {
+            folder
+                .path()
+                .join(format!("{name}{}.txt", "long".repeat(24)))
+        });
         std::fs::write(&paths[0], "旧值\n尾\n").unwrap();
         std::fs::write(&paths[1], "新值🦀\n尾\n").unwrap();
-        let mut page = None;
+        let mut desktop = None;
         let handle = cx.open_window(size(px(1000.), px(720.)), |w, cx| {
-            let p = cx.new(|cx| Page::new(Spec::default(), w, cx));
-            page = Some(p.clone());
-            Root::new(p, w, cx)
+            let view = cx.new(|cx| Desktop::new(vec![Spec::default()], w, cx));
+            desktop = Some(view.clone());
+            Root::new(view, w, cx)
         });
-        let page = page.unwrap();
+        let desktop = desktop.unwrap();
+        let page = desktop.read_with(cx, |view, _| view.tabs[0].clone());
         settle(cx, handle);
         for (side, path) in paths.iter().enumerate() {
             cx.update_window(handle.into(), |_, w, cx| {
@@ -1373,6 +1379,12 @@ mod file_prompt_tests {
             });
             settle(cx, handle);
             assert!(!cx.did_prompt_for_paths());
+            cx.update_window(handle.into(), |_, w, cx| {
+                assert!(!page.read(cx).dirty());
+                assert!(w.try_find(("tab-dirty", 0usize)).is_none());
+                assert_eq!(w.find(("close", 0usize)).bounds().size.width, px(20.));
+            })
+            .unwrap();
         }
         cx.update_window(handle.into(), |_, w, cx| {
             assert_eq!(page.read(cx).model.as_ref().unwrap().changes.len(), 1);
@@ -1399,6 +1411,8 @@ mod file_prompt_tests {
         .unwrap();
         settle(cx, handle);
         cx.update_window(handle.into(), |_, w, cx| {
+            assert!(w.try_find(("tab-dirty", 0usize)).is_some());
+            assert_eq!(w.find(("close", 0usize)).bounds().size.width, px(20.));
             page.update(cx, |p, cx| p.pick_side(0, w, cx))
         })
         .unwrap();
@@ -1413,5 +1427,25 @@ mod file_prompt_tests {
             assert_eq!(p.spec.left, paths[0].to_string_lossy());
             assert_eq!(p.editors[0].read(cx).value().as_ref(), "未保存的编辑");
         });
+        cx.update_window(handle.into(), |_, w, cx| {
+            let editor = page.read(cx).editors[0].clone();
+            editor.update(cx, |s, cx| s.focus(w, cx));
+            w.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-z"
+                } else {
+                    "ctrl-z"
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert!(!page.read(cx).dirty());
+            w.click(("close", 0usize), cx);
+            assert!(desktop.read(cx).tabs.is_empty());
+        })
+        .unwrap();
     }
 }
