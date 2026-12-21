@@ -250,6 +250,67 @@ fn recompare_does_not_reset_edit_history(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn undo_keeps_compare_layout_while_diff_updates(cx: &mut TestAppContext) {
+    let original = "header\nshared\n";
+    let edited = "edited header\nshared\n";
+    let (handle, page) = open(
+        cx,
+        engine::compare(
+            ["header\nleft-only\nshared\n".into(), original.into()],
+            &Default::default(),
+        )
+        .unwrap(),
+    );
+    settle(cx, handle);
+    let (editor, bounds) = cx
+        .update_window(handle.into(), |_, w, cx| {
+            let editor = page.read(cx).editors[1].clone();
+            editor.update(cx, |s, cx| s.focus(w, cx));
+            w.render_frame(cx);
+            let bounds = editor.read(cx).input_bounds();
+            TestInput::new(ElementInputHandler::new(bounds, editor.clone()), w)
+                .commit_text("edited ", cx);
+            (editor, bounds)
+        })
+        .unwrap();
+    settle(cx, handle);
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(240));
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(page.read(cx).model.as_ref().unwrap().text[1], edited);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, _, cx| {
+        let state = editor.read(cx);
+        assert_eq!(state.value().as_ref(), original);
+        assert_eq!(page.read(cx).model.as_ref().unwrap().text[1], edited);
+        assert_eq!(state.input_bounds(), bounds);
+        assert_eq!(state.display_map().buffer_line_to_display_row(1), 2);
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(240));
+    settle(cx, handle);
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(page.read(cx).model.as_ref().unwrap().text[1], original);
+        assert_eq!(editor.read(cx).input_bounds(), bounds);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn deferred_programmatic_seek_synchronizes_without_feedback(cx: &mut TestAppContext) {
     let (handle, page) = open(cx, fixture(1000));
     settle(cx, handle);

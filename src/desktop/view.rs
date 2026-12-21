@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::{
+    menu::{ContextMenuExt, PopupMenuItem},
+    Disableable,
+};
 
 fn tool(
     id: &'static str,
@@ -642,6 +645,7 @@ impl Page {
             .xsmall()
             .size(px(20.))
             .tab_stop(false)
+            .disabled(self.stale)
             .text_color(rgb(if cx.theme().is_dark() {
                 0x94c2ff
             } else {
@@ -669,7 +673,7 @@ impl Page {
             .bg(chrome(cx))
             .border_r_1()
             .border_color(cx.theme().border);
-        if self.stale || self.locked || !self.editable() {
+        if self.locked || !self.editable() {
             return gutter;
         }
         let Some(model) = &self.model else {
@@ -882,10 +886,11 @@ impl Page {
                         )
                 }),
             )
-            .when(
-                self.spec.kind != Kind::Edit && !self.stale && !self.vertical,
-                |d| {
-                    let m = self.model.as_ref().unwrap();
+            .when_some(
+                self.model
+                    .as_ref()
+                    .filter(|_| self.spec.kind != Kind::Edit && !self.vertical),
+                |d, m| {
                     let n = m.pairs.len().max(1) as f32;
                     let mut last = None;
                     d.child(div().relative().w(px(17.)).bg(chrome(cx)).children(
@@ -915,7 +920,7 @@ impl Page {
                                     .min_h(px(3.))
                                     .h(relative(b.lines[0].len().max(b.lines[1].len()) as f32 / n))
                                     .bg(rgb(color))
-                                    .cursor_pointer()
+                                    .when(!self.stale, |d| d.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| this.seek(i, cx))),
                             )
                         }),
@@ -1242,7 +1247,7 @@ impl Render for Page {
             self.refresh_alignment_next_frame(w, cx)
         }
         let t = cx.theme();
-        let summary = if self.loading || self.stale {
+        let summary = if self.loading {
             tr("正在比较…").into()
         } else if self.spec.kind == Kind::Edit {
             tr("文本编辑").into()

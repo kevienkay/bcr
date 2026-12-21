@@ -411,21 +411,8 @@ impl Page {
         if self.model.is_none() {
             return;
         }
-        if !self.stale {
-            self.stale = true;
-            self.current = None;
-            for e in &self.editors {
-                e.update(cx, |s, cx| {
-                    s.set_spacer_provider(None, cx);
-                })
-            }
-            for d in &self.spans {
-                d.clear(cx)
-            }
-            for d in self.decorations.drain(..) {
-                d.dispose(cx)
-            }
-        }
+        // Keep the displayed diff until install can replace its spacers and highlights together.
+        self.stale = true;
         let opts = self.spec.opts.clone();
         let anchors = self.anchors.clone();
         let replacements = self.spec.replacements.clone();
@@ -643,6 +630,9 @@ impl Page {
         cx.notify()
     }
     fn seek(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.stale {
+            return;
+        }
         let Some(m) = &self.model else { return };
         let Some(b) = m.changes.get(index) else {
             return;
