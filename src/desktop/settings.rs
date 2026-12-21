@@ -896,7 +896,10 @@ impl Render for Panel {
         }
         if cfg!(target_os = "macos") && w.is_window_active() {
             edit_menu::sync_native(
-                edit_menu::items(None, |cmd| edit_menu::input_action(cmd).is_some()),
+                Some(edit_menu::items(None, |cmd| {
+                    edit_menu::input_action(cmd).is_some()
+                })),
+                false,
                 cx,
             );
         }

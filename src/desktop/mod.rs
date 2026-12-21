@@ -887,8 +887,10 @@ impl Render for Desktop {
         use gpui_kit::component::input::{Redo, Undo};
         let native_menu = cx.platform_info().is_mac();
         if native_menu && w.is_window_active() {
-            let page = self.active.map(|i| self.tabs[i].read(cx));
-            edit_menu::sync_native(self.edit_items(page, w, cx), cx);
+            let edit = self
+                .active
+                .map(|i| self.edit_items(Some(self.tabs[i].read(cx)), w, cx));
+            edit_menu::sync_native(edit, !self.tabs.is_empty(), cx);
         }
         let t = cx.theme();
         div()
@@ -988,7 +990,9 @@ impl Render for Desktop {
                 cx.stop_propagation();
                 w.prevent_default()
             }))
-            .when(!native_menu, |d| d.child(edit_menu::window_menu_bar(cx)))
+            .when(!native_menu, |d| {
+                d.child(edit_menu::window_menu_bar(self, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -1176,7 +1180,7 @@ pub fn run(args: &GuiArgs) -> i32 {
             ]);
             edit_menu::shortcuts(cx);
             if cx.platform_info().is_mac() {
-                edit_menu::sync_native(edit_menu::items(None, |_| false), cx);
+                edit_menu::sync_native(None, false, cx);
             }
             cx.on_action(|_: &Quit, cx| windows::quit(cx));
             cx.on_window_closed(|cx, _| {
@@ -1206,63 +1210,90 @@ pub fn run(args: &GuiArgs) -> i32 {
     0
 }
 
-fn app_menus(edit: Menu) -> [Menu; 8] {
-    [
-        Menu::new("bcr").items([
-            MenuItem::action(tr("设置"), Preferences),
-            MenuItem::separator(),
-            MenuItem::action(tr("退出 bcr"), Quit),
-        ]),
-        Menu::new(tr("会话")).items([
-            MenuItem::submenu(
-                Menu::new(tr("新建会话"))
-                    .items(Kind::ALL.map(|k| MenuItem::action(k.info().0, NewSession(k)))),
-            ),
-            MenuItem::action(tr("新建标签页"), NewTab),
-            MenuItem::action(tr("新建窗口"), NewWindow),
-            MenuItem::separator(),
-            MenuItem::action(tr("打开工作空间…"), OpenWorkspace),
-            MenuItem::action(tr("保存工作空间…"), SaveWorkspace),
+fn app_menus(edit: Option<Menu>, has_tabs: bool) -> Vec<Menu> {
+    let has_page = edit.is_some();
+    let mut session = Menu::new(tr("会话")).items([
+        MenuItem::submenu(
+            Menu::new(tr("新建会话"))
+                .items(Kind::ALL.map(|k| MenuItem::action(k.info().0, NewSession(k)))),
+        ),
+        MenuItem::action(tr("新建标签页"), NewTab),
+        MenuItem::action(tr("新建窗口"), NewWindow),
+        MenuItem::separator(),
+        MenuItem::action(tr("打开工作空间…"), OpenWorkspace),
+        MenuItem::action(tr("保存工作空间…"), SaveWorkspace),
+    ]);
+    let mut file = Menu::new(tr("文件")).items([MenuItem::action(tr("打开文件…"), OpenFiles)]);
+    let mut search = Menu::new(tr("搜索"));
+    let mut window = Menu::new(tr("窗口")).items([MenuItem::action(tr("新建窗口"), NewWindow)]);
+    if has_tabs {
+        window.items.extend([
+            MenuItem::action(tr("选择上一个标签页"), PreviousTab),
+            MenuItem::action(tr("选择下一个标签页"), NextTab),
+        ]);
+    }
+    if has_page {
+        session.items.extend([
             MenuItem::action(tr("保存会话"), SaveSession),
             MenuItem::action(tr("会话设置"), SessionRules),
             MenuItem::action(tr("交换两侧"), SwapSides),
             MenuItem::separator(),
             MenuItem::action(tr("关闭标签页"), CloseTab),
             MenuItem::action(tr("关闭其它标签页"), CloseOtherTabs),
-        ]),
-        Menu::new(tr("文件")).items([
-            MenuItem::action(tr("打开文件…"), OpenFiles),
+        ]);
+        file.items.extend([
             MenuItem::action(tr("保存文件"), SaveFile),
             MenuItem::action(tr("另存为…"), SaveAs),
             MenuItem::action(tr("重新比较"), RefreshView),
             MenuItem::action(tr("导出报告…"), ExportReport),
+        ]);
+        search.items.extend([
+            MenuItem::action(tr("查找"), FindInPage),
+            MenuItem::action(tr("查找下一项"), FindNext),
+            MenuItem::action(tr("查找上一项"), FindPrevious),
+            MenuItem::action(tr("转到行…"), GoToLine),
+            MenuItem::separator(),
+        ]);
+        window
+            .items
+            .push(MenuItem::action(tr("移动标签页到新窗口"), MoveTab));
+    }
+    search.items.push(MenuItem::action(
+        tr("在文件中查找"),
+        NewSession(Kind::FindFiles),
+    ));
+    window
+        .items
+        .push(MenuItem::action(tr("合并所有窗口"), MergeWindows));
+
+    let mut menus = vec![
+        Menu::new("bcr").items([
+            MenuItem::action(tr("设置"), Preferences),
+            MenuItem::separator(),
+            MenuItem::action(tr("退出 bcr"), Quit),
         ]),
-        edit,
-        Menu::new(tr("比较")).items([
+        session,
+        file,
+    ];
+    if let Some(edit) = edit {
+        menus.push(edit);
+        menus.push(Menu::new(tr("比较")).items([
             MenuItem::action(tr("上一差异"), PreviousDiff),
             MenuItem::action(tr("下一差异"), NextDiff),
             MenuItem::separator(),
             MenuItem::action(tr("复制到左侧"), CopyLeft),
             MenuItem::action(tr("复制到右侧"), CopyRight),
-        ]),
-        Menu::new(tr("搜索")).items([
-            MenuItem::action(tr("查找"), FindInPage),
-            MenuItem::action(tr("查找下一项"), FindNext),
-            MenuItem::action(tr("查找上一项"), FindPrevious),
-            MenuItem::action(tr("转到行…"), GoToLine),
-        ]),
-        Menu::new(tr("视图")).items([
+        ]));
+    }
+    menus.push(search);
+    if has_page {
+        menus.push(Menu::new(tr("视图")).items([
             MenuItem::action(tr("自动换行"), ToggleWrap),
             MenuItem::action(tr("行号"), ToggleNumbers),
             MenuItem::action(tr("显示空白符"), ToggleSpaces),
             MenuItem::action(tr("语法高亮"), ToggleSyntax),
-        ]),
-        Menu::new(tr("窗口")).items([
-            MenuItem::action(tr("新建窗口"), NewWindow),
-            MenuItem::action(tr("选择上一个标签页"), PreviousTab),
-            MenuItem::action(tr("选择下一个标签页"), NextTab),
-            MenuItem::action(tr("移动标签页到新窗口"), MoveTab),
-            MenuItem::action(tr("合并所有窗口"), MergeWindows),
-        ]),
-    ]
+        ]));
+    }
+    menus.push(window);
+    menus
 }

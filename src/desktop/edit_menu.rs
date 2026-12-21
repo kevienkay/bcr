@@ -311,20 +311,22 @@ fn edit_group(items: &[Item], native: bool) -> Menu {
 #[derive(Default)]
 struct MenuState {
     language: Option<i18n::Lang>,
-    items: Vec<Item>,
+    items: Option<Vec<Item>>,
+    has_tabs: bool,
 }
 impl Global for MenuState {}
 
-pub(super) fn sync_native(entries: Vec<Item>, cx: &mut App) {
+pub(super) fn sync_native(entries: Option<Vec<Item>>, has_tabs: bool, cx: &mut App) {
     let lang = i18n::current();
     let state = cx.default_global::<MenuState>();
-    if state.language == Some(lang) && state.items == entries {
+    if state.language == Some(lang) && state.items == entries && state.has_tabs == has_tabs {
         return;
     }
     state.language = Some(lang);
     state.items = entries;
-    let edit = edit_group(&state.items, true);
-    cx.set_menus(app_menus(edit));
+    state.has_tabs = has_tabs;
+    let edit = state.items.as_deref().map(|items| edit_group(items, true));
+    cx.set_menus(app_menus(edit, has_tabs));
 }
 
 pub(super) fn shortcuts(cx: &mut App) {
@@ -447,13 +449,15 @@ pub(super) fn shortcuts(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-pub(super) fn window_menu_bar(cx: &Context<Desktop>) -> impl IntoElement {
+pub(super) fn window_menu_bar(desktop: &Desktop, cx: &Context<Desktop>) -> impl IntoElement {
     use gpui_kit::component::{
         button::{Button, ButtonVariants},
         menu::DropdownMenu,
     };
-    let desktop = cx.weak_entity();
     let edit_name = tr("编辑");
+    let edit = desktop.active.map(|_| Menu::new(edit_name));
+    let entries = app_menus(edit, !desktop.tabs.is_empty());
+    let desktop = cx.weak_entity();
     div()
         .id("application-menu-bar")
         .role(Role::MenuBar)
@@ -466,46 +470,43 @@ pub(super) fn window_menu_bar(cx: &Context<Desktop>) -> impl IntoElement {
         .bg(chrome(cx))
         .border_b_1()
         .border_color(cx.theme().border)
-        .children(
-            app_menus(Menu::new(edit_name))
-                .into_iter()
-                .map(move |entry| {
-                    let entry = entry.owned();
-                    let is_edit = entry.name == edit_name;
-                    let desktop = desktop.clone();
-                    Button::new(SharedString::from(format!(
-                        "application-menu:{}",
-                        entry.name
-                    )))
-                    .ghost()
-                    .small()
-                    .label(entry.name.clone())
-                    .dropdown_menu(move |menu, w, cx| {
-                        let Some(desktop) = desktop.upgrade() else {
-                            return menu;
-                        };
-                        let desktop = desktop.read(cx);
-                        let page = desktop.active.map(|i| desktop.tabs[i].read(cx));
-                        let focus = match page {
-                            Some(page)
-                                if !page.focus.contains_focused(w, cx)
-                                    && !(is_edit && desktop.session_name_focused(w, cx)) =>
-                            {
-                                page.focus.clone()
-                            }
-                            _ => w.focused(cx).unwrap_or_else(|| desktop.focus.clone()),
-                        };
-                        let entries = if is_edit {
-                            edit_group(&desktop.edit_items(page, w, cx), false)
-                                .owned()
-                                .items
-                        } else {
-                            entry.items.clone()
-                        };
-                        popup_items(menu.action_context(focus.clone()), entries, &focus, w, cx)
-                    })
-                }),
-        )
+        .children(entries.into_iter().map(move |entry| {
+            let entry = entry.owned();
+            let is_edit = entry.name == edit_name;
+            let desktop = desktop.clone();
+            Button::new(SharedString::from(format!(
+                "application-menu:{}",
+                entry.name
+            )))
+            .ghost()
+            .small()
+            .label(entry.name.clone())
+            .dropdown_menu(move |menu, w, cx| {
+                let Some(desktop) = desktop.upgrade() else {
+                    return menu;
+                };
+                let desktop = desktop.read(cx);
+                let page = desktop.active.map(|i| desktop.tabs[i].read(cx));
+                let focus = match page {
+                    None => desktop.focus.clone(),
+                    Some(page)
+                        if !page.focus.contains_focused(w, cx)
+                            && !(is_edit && desktop.session_name_focused(w, cx)) =>
+                    {
+                        page.focus.clone()
+                    }
+                    _ => w.focused(cx).unwrap_or_else(|| desktop.focus.clone()),
+                };
+                let entries = if is_edit {
+                    edit_group(&desktop.edit_items(page, w, cx), false)
+                        .owned()
+                        .items
+                } else {
+                    entry.items.clone()
+                };
+                popup_items(menu.action_context(focus.clone()), entries, &focus, w, cx)
+            })
+        }))
 }
 
 fn popup_items(

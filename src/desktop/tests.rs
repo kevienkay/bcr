@@ -1128,7 +1128,12 @@ fn new_pairs_receive_defaults_while_restored_specs_remain_unchanged(cx: &mut Tes
 
 #[gpui_kit::test]
 fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestAppContext) {
-    use super::Desktop;
+    use super::{tr, Desktop, Kind, OperatingSystem, PlatformInfo, PlatformTarget, SharedString};
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    let menu = |label| SharedString::from(format!("application-menu:{}", tr(label)));
     let dir = tempfile::tempdir().unwrap();
     let paths = [dir.path().join("a.txt"), dir.path().join("b.txt")];
     for (i, p) in paths.iter().enumerate() {
@@ -1144,8 +1149,20 @@ fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestApp
     let desktop = desktop.unwrap();
     settle(cx, handle);
     cx.update_window(handle.into(), |_, w, cx| {
+        for label in ["会话", "文件", "搜索", "窗口"] {
+            w.find(menu(label));
+        }
+        for label in ["编辑", "比较", "视图"] {
+            assert!(w.try_find(menu(label)).is_none());
+        }
+        w.click(menu("文件"), cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.update_window(handle.into(), |_, w, cx| {
         desktop.update(cx, |d, cx| {
-            d.open_files(w, cx);
             assert!(d.tabs.is_empty());
             d.open_files(w, cx);
         })
@@ -1158,6 +1175,9 @@ fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestApp
     settle(cx, handle);
     assert!(!cx.did_prompt_for_paths());
     cx.update_window(handle.into(), |_, w, cx| {
+        for label in ["编辑", "比较", "视图"] {
+            w.find(menu(label));
+        }
         desktop.update(cx, |d, cx| {
             assert_eq!(d.tabs.len(), 1);
             assert_eq!(d.tabs[0].read(cx).model.as_ref().unwrap().changes.len(), 1);
@@ -1170,6 +1190,19 @@ fn open_files_waits_for_native_selection_and_cancel_adds_no_tab(cx: &mut TestApp
     desktop.read_with(cx, |d, _| {
         assert!(!d.choosing);
         assert_eq!(d.tabs.len(), 1);
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        desktop.update(cx, |d, cx| d.select(None, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find(menu("编辑")).is_none());
+        w.click(menu("搜索"), cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    desktop.read_with(cx, |d, cx| {
+        let active = d.active.unwrap();
+        assert_eq!(d.tabs[active].read(cx).spec.kind, Kind::FindFiles);
     });
 }
 
@@ -1544,13 +1577,26 @@ fn native_edit_menu_changes_with_the_active_session(cx: &mut TestAppContext) {
             w.render_frame(cx);
             assert!(!has(cx, Command::Expand));
             assert!(has(cx, Command::Indent));
+            desktop.update(cx, |p, cx| p.select(None, w, cx));
+            w.render_frame(cx);
         } else {
-            edit_menu::sync_native(edit_menu::items(Some(Kind::Dir), |_| false), cx);
+            edit_menu::sync_native(Some(edit_menu::items(Some(Kind::Dir), |_| false)), true, cx);
             assert!(has(cx, Command::Expand));
-            edit_menu::sync_native(edit_menu::items(Some(Kind::Diff), |_| false), cx);
+            edit_menu::sync_native(
+                Some(edit_menu::items(Some(Kind::Diff), |_| false)),
+                true,
+                cx,
+            );
             assert!(!has(cx, Command::Expand));
             assert!(has(cx, Command::Indent));
+            edit_menu::sync_native(None, true, cx);
         }
+        assert!(cx
+            .get_menus()
+            .unwrap()
+            .iter()
+            .all(|m| m.name != super::tr("编辑")));
+        assert!(!has(cx, Command::Indent));
     })
     .unwrap();
 }
