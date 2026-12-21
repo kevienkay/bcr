@@ -31,8 +31,8 @@ impl History {
 }
 
 impl Page {
-    pub(in crate::gui) fn edit_enabled(&self, cmd: Command, w: &Window, cx: &App) -> bool {
-        let entry = [
+    fn focused_input<'a>(&self, w: &Window, cx: &'a App) -> Option<&'a InputState> {
+        [
             &self.search,
             &self.replacement,
             &self.line,
@@ -41,12 +41,16 @@ impl Page {
             &self.patterns[1],
         ]
         .into_iter()
-        .find(|s| s.read(cx).focus_handle(cx).is_focused(w));
-        if let Some(input) = entry {
+        .map(|input| input.read(cx))
+        .find(|s| s.focus_handle(cx).is_focused(w))
+    }
+
+    pub(in crate::gui) fn edit_enabled(&self, cmd: Command, w: &Window, cx: &App) -> bool {
+        if let Some(input) = self.focused_input(w, cx) {
             return match cmd {
                 Undo | Redo | Paste => true,
-                Cut | Copy | Delete => input.read(cx).is_copyable(),
-                SelectAll => input.read(cx).text().len() != 0,
+                Cut | Copy | Delete => input.is_copyable(),
+                SelectAll => input.text().len() != 0,
                 _ => false,
             };
         }
@@ -228,7 +232,15 @@ impl Page {
         }
     }
 
-    pub(super) fn run_basic(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::gui) fn run_basic(
+        &mut self,
+        cmd: Command,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(cmd, Undo | Redo) && self.focused_input(w, cx).is_some() {
+            return;
+        }
         if self.output.read(cx).focus_handle(cx).is_focused(w) {
             if matches!(cmd, Undo | Redo) && !self.manual_output(cx) {
                 self.restore_merge(cmd == Redo, w, cx);

@@ -13,6 +13,7 @@ use gpui_kit::{
 
 fn open(cx: &mut TestAppContext, model: Model) -> (WindowHandle<Root>, Entity<Page>) {
     cx.update(gpui_kit::init);
+    cx.update(super::edit_menu::shortcuts);
     let mut content = None;
     let window = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
         let page = cx.new(|cx| {
@@ -220,33 +221,38 @@ fn wrap_padding_aligns_the_line_after_unequal_long_lines(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn recompare_does_not_reset_edit_history(cx: &mut TestAppContext) {
     let (handle, page) = open(cx, fixture(30));
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let editor = page.read(cx).editors[1].clone();
-        editor.update(cx, |s, cx| s.focus(window, cx));
-        window.render_frame(cx);
-        let before = editor.read(cx).value().to_string();
-        let bounds = editor.read(cx).input_bounds();
-        TestInput::new(ElementInputHandler::new(bounds, editor.clone()), window)
-            .commit_text("新增", cx);
-        let left = page.read(cx).editors[0].read(cx).value().to_string();
-        let right = editor.read(cx).value().to_string();
-        let model = engine::compare([left, right], &Default::default()).unwrap();
-        page.update(cx, |p, cx| p.install(model, false, window, cx));
-        for _ in 0..3 {
+    let before = cx
+        .update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-        }
-        window.press(
-            if cfg!(target_os = "macos") {
-                "cmd-z"
-            } else {
-                "ctrl-z"
-            },
-            cx,
-        );
-        assert_eq!(editor.read(cx).value().as_ref(), before);
-    })
-    .unwrap();
+            let editor = page.read(cx).editors[1].clone();
+            editor.update(cx, |s, cx| s.focus(window, cx));
+            window.render_frame(cx);
+            let before = editor.read(cx).value().to_string();
+            let bounds = editor.read(cx).input_bounds();
+            TestInput::new(ElementInputHandler::new(bounds, editor.clone()), window)
+                .commit_text("新增", cx);
+            let left = page.read(cx).editors[0].read(cx).value().to_string();
+            let right = editor.read(cx).value().to_string();
+            let model = engine::compare([left, right], &Default::default()).unwrap();
+            page.update(cx, |p, cx| p.install(model, false, window, cx));
+            for _ in 0..3 {
+                window.render_frame(cx);
+            }
+            page.read(cx).focus.clone().focus(window, cx);
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-z"
+                } else {
+                    "ctrl-z"
+                },
+                cx,
+            );
+            before
+        })
+        .unwrap();
+    page.read_with(cx, |p, cx| {
+        assert_eq!(p.editors[1].read(cx).value().as_ref(), before)
+    });
 }
 
 #[gpui_kit::test]
@@ -768,6 +774,7 @@ fn moving_and_merging_windows_preserves_clean_sessions(cx: &mut TestAppContext) 
 
 fn open_spec(cx: &mut TestAppContext, spec: Spec) -> (WindowHandle<Root>, Entity<Page>) {
     cx.update(gpui_kit::init);
+    cx.update(super::edit_menu::shortcuts);
     let mut page = None;
     let handle = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
         let view = cx.new(|cx| Page::new(spec, w, cx));
@@ -1546,6 +1553,78 @@ fn native_edit_menu_changes_with_the_active_session(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn windows_menu_bar_and_undo_shortcut_target_the_active_comparison(cx: &mut TestAppContext) {
+    use super::{edit_menu, tr, Desktop, OperatingSystem, PlatformInfo, PlatformTarget};
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    cx.update(gpui_kit::init);
+    cx.update(edit_menu::shortcuts);
+
+    let original = "right\n";
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let view = cx.new(|cx| {
+            Desktop::new(
+                vec![Spec {
+                    initial_text: Some(["left\n".into(), original.into()]),
+                    ..Default::default()
+                }],
+                w,
+                cx,
+            )
+        });
+        desktop = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desktop = desktop.unwrap();
+    settle(cx, handle);
+    let editor = cx
+        .update_window(handle.into(), |_, w, cx| {
+            for menu in ["文件", "编辑", "比较", "搜索", "视图", "窗口"] {
+                w.find(gpui_kit::SharedString::from(format!(
+                    "application-menu:{}",
+                    tr(menu)
+                )));
+            }
+            let page = desktop.read(cx).tabs[0].clone();
+            let editor = page.read(cx).editors[1].clone();
+            editor.update(cx, |s, cx| {
+                s.focus(w, cx);
+                s.replace("first ", w, cx);
+                s.replace("second ", w, cx);
+            });
+            desktop.read(cx).focus.clone().focus(w, cx);
+            w.press("ctrl-z", cx);
+            editor
+        })
+        .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "first right\n");
+        w.press("ctrl-y", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "first second right\n");
+
+        w.click(
+            gpui_kit::SharedString::from(format!("application-menu:{}", tr("编辑"))),
+            cx,
+        );
+        w.press("down", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert_eq!(editor.read(cx).value().as_ref(), "first right\n");
+        w.press("ctrl-z", cx);
+    })
+    .unwrap();
+    editor.read_with(cx, |s, _| assert_eq!(s.value().as_ref(), original));
 }
 
 #[test]

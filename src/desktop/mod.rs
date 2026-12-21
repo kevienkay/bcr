@@ -517,6 +517,25 @@ impl Desktop {
         }
         cx.notify()
     }
+
+    fn session_name_focused(&self, w: &Window, cx: &App) -> bool {
+        self.session_edit && self.session_name.read(cx).focus_handle(cx).is_focused(w)
+    }
+
+    fn edit_items(&self, page: Option<&Page>, w: &Window, cx: &App) -> Vec<edit_menu::Item> {
+        edit_menu::items(page.map(|p| p.spec.kind), |cmd| {
+            if self.session_name_focused(w, cx) {
+                return edit_menu::input_action(cmd).is_some();
+            }
+            page.is_some_and(|p| p.edit_enabled(cmd, w, cx))
+        })
+    }
+
+    fn edit_history(&self, command: edit_menu::Command, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.active.filter(|_| !self.session_name_focused(w, cx)) {
+            self.tabs[i].update(cx, |p, cx| p.run_basic(command, w, cx));
+        }
+    }
     fn close(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.tabs[i].read(cx).busy {
             error(tr("请等待当前操作完成"));
@@ -865,16 +884,11 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = self.active.map(|i| self.tabs[i].clone());
-        if cfg!(target_os = "macos") && w.is_window_active() {
-            let page = page.as_ref().map(|p| p.read(cx));
-            let entries = edit_menu::items(page.map(|p| p.spec.kind), |cmd| {
-                if self.session_edit && self.session_name.read(cx).focus_handle(cx).is_focused(w) {
-                    return edit_menu::input_action(cmd).is_some();
-                }
-                page.is_some_and(|p| p.edit_enabled(cmd, w, cx))
-            });
-            edit_menu::sync_native(entries, cx);
+        use gpui_kit::component::input::{Redo, Undo};
+        let native_menu = cx.platform_info().is_mac();
+        if native_menu && w.is_window_active() {
+            let page = self.active.map(|i| self.tabs[i].read(cx));
+            edit_menu::sync_native(self.edit_items(page, w, cx), cx);
         }
         let t = cx.theme();
         div()
@@ -894,6 +908,12 @@ impl Render for Desktop {
                         if let Some(i) = p.active {
                             p.close(i, w, cx)
                         }
+                    }))
+                    .on_action(cx.listener(|p, _: &Undo, w, cx| {
+                        p.edit_history(edit_menu::Command::Undo, w, cx)
+                    }))
+                    .on_action(cx.listener(|p, _: &Redo, w, cx| {
+                        p.edit_history(edit_menu::Command::Redo, w, cx)
                     }))
             })
             .when(
@@ -968,6 +988,7 @@ impl Render for Desktop {
                 cx.stop_propagation();
                 w.prevent_default()
             }))
+            .when(!native_menu, |d| d.child(edit_menu::window_menu_bar(cx)))
             .child(
                 div()
                     .flex()
@@ -1008,10 +1029,7 @@ impl Render for Desktop {
                                     .map(|(i, tab)| self.tab(i, tab, cx)),
                             ),
                     )
-                    .when(!cfg!(target_os = "macos"), |d| {
-                        d.child(edit_menu::window_menu(page))
-                    })
-                    .child(self.window_menu(cx))
+                    .when(native_menu, |d| d.child(self.window_menu(cx)))
                     .child(self.settings_button())
                     .child(
                         div()
@@ -1157,7 +1175,9 @@ pub fn run(args: &GuiArgs) -> i32 {
                 KeyBinding::new("cmd-f", FindInPage, None),
             ]);
             edit_menu::shortcuts(cx);
-            edit_menu::sync_native(edit_menu::items(None, |_| false), cx);
+            if cx.platform_info().is_mac() {
+                edit_menu::sync_native(edit_menu::items(None, |_| false), cx);
+            }
             cx.on_action(|_: &Quit, cx| windows::quit(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -1186,8 +1206,8 @@ pub fn run(args: &GuiArgs) -> i32 {
     0
 }
 
-fn set_native_menus(edit: Menu, cx: &mut App) {
-    cx.set_menus([
+fn app_menus(edit: Menu) -> [Menu; 8] {
+    [
         Menu::new("bcr").items([
             MenuItem::action(tr("设置"), Preferences),
             MenuItem::separator(),
@@ -1244,5 +1264,5 @@ fn set_native_menus(edit: Menu, cx: &mut App) {
             MenuItem::action(tr("移动标签页到新窗口"), MoveTab),
             MenuItem::action(tr("合并所有窗口"), MergeWindows),
         ]),
-    ]);
+    ]
 }

@@ -1188,8 +1188,6 @@ impl Page {
         {
             use edit_menu::Command::*;
             let op = match k.key.as_str() {
-                "z" if cmd => Some(if m.shift { Redo } else { Undo }),
-                "y" if cmd && !cfg!(target_os = "macos") => Some(Redo),
                 "a" if cmd && !m.shift => Some(SelectAll),
                 "c" if cmd => Some(Copy),
                 "v" if cmd => Some(Paste),

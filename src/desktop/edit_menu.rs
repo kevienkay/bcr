@@ -283,25 +283,29 @@ fn menu_action(command: Command) -> Box<dyn Action> {
 }
 
 impl Item {
-    fn native(&self) -> MenuItem {
+    fn menu_item(&self, native: bool) -> MenuItem {
         match self {
             Self::Command(name, cmd, enabled) => MenuItem::Action {
                 name: (*name).into(),
-                action: if *enabled {
-                    menu_action(*cmd)
-                } else {
+                action: if native && !enabled {
                     Box::new(DisabledEditAction(*cmd))
+                } else {
+                    menu_action(*cmd)
                 },
                 os_action: None,
                 checked: false,
                 disabled: !*enabled,
             },
-            Self::Group(name, items) => {
-                MenuItem::submenu(Menu::new(*name).items(items.iter().map(Self::native)))
-            }
+            Self::Group(name, items) => MenuItem::submenu(
+                Menu::new(*name).items(items.iter().map(|item| item.menu_item(native))),
+            ),
             Self::Separator => MenuItem::separator(),
         }
     }
+}
+
+fn edit_group(items: &[Item], native: bool) -> Menu {
+    Menu::new(tr("编辑")).items(items.iter().map(|item| item.menu_item(native)))
 }
 
 #[derive(Default)]
@@ -319,17 +323,14 @@ pub(super) fn sync_native(entries: Vec<Item>, cx: &mut App) {
     }
     state.language = Some(lang);
     state.items = entries;
-    let edit = Menu::new(tr("编辑")).items(state.items.iter().map(Item::native));
-    set_native_menus(edit, cx);
+    let edit = edit_group(&state.items, true);
+    cx.set_menus(app_menus(edit));
 }
 
 pub(super) fn shortcuts(cx: &mut App) {
-    let primary = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
-    let bind = |key: &str, action, context: &str| {
+    let mac = cx.platform_info().is_mac();
+    let primary = if mac { "cmd" } else { "ctrl" };
+    let bind = |key: &str, action, context: Option<&str>| {
         KeyBinding::load(
             &if key.starts_with("ctrl-") || key == "delete" {
                 key.to_owned()
@@ -337,9 +338,9 @@ pub(super) fn shortcuts(cx: &mut App) {
                 format!("{primary}-{key}")
             },
             action,
-            Some(std::rc::Rc::new(
-                KeyBindingContextPredicate::parse(context).unwrap(),
-            )),
+            context.map(|context| {
+                std::rc::Rc::new(KeyBindingContextPredicate::parse(context).unwrap())
+            }),
             false,
             None,
             cx,
@@ -352,7 +353,7 @@ pub(super) fn shortcuts(cx: &mut App) {
         bind(
             key,
             Box::new(DisabledEditAction(cmd)),
-            "BcrDisabledEditMenu",
+            Some("BcrDisabledEditMenu"),
         )
     };
     let mut bindings = Vec::new();
@@ -414,15 +415,23 @@ pub(super) fn shortcuts(cx: &mut App) {
         ),
     ] {
         for (key, cmd) in commands {
-            bindings.push(bind(key, Box::new(EditAction(cmd)), kind));
+            bindings.push(bind(key, Box::new(EditAction(cmd)), Some(kind)));
             bindings.push(disabled(key, cmd));
         }
     }
     for (key, cmd) in [("]", Indent), ("[", Outdent)] {
         for kind in ["TextDiff", "TextEdit"] {
-            bindings.push(bind(key, Box::new(EditAction(cmd)), kind));
+            bindings.push(bind(key, Box::new(EditAction(cmd)), Some(kind)));
             bindings.push(disabled(key, cmd));
         }
+    }
+    // The Input bindings handle a focused editor. These also reach the active
+    // comparison when focus is on the page or elsewhere in the window.
+    for (key, cmd) in [("z", Undo), ("shift-z", Redo)] {
+        bindings.push(bind(key, menu_action(cmd), None));
+    }
+    if !mac {
+        bindings.push(bind("y", menu_action(Redo), None));
     }
     for (key, cmd) in [
         ("z", Undo),
@@ -438,52 +447,100 @@ pub(super) fn shortcuts(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-pub(super) fn window_menu(page: Option<Entity<Page>>) -> impl IntoElement {
+pub(super) fn window_menu_bar(cx: &Context<Desktop>) -> impl IntoElement {
     use gpui_kit::component::{
         button::{Button, ButtonVariants},
         menu::DropdownMenu,
     };
-    let target = page.as_ref().map(Entity::downgrade);
-    Button::new("edit-menu")
-        .ghost()
-        .small()
-        .label(tr("编辑"))
-        .dropdown_menu(move |menu, w, cx| {
-            let page = target.as_ref().and_then(WeakEntity::upgrade);
-            let state = page.as_ref().map(|p| p.read(cx));
-            let entries = items(state.map(|p| p.spec.kind), |cmd| {
-                state.is_some_and(|p| p.edit_enabled(cmd, w, cx))
-            });
-            let menu = if let Some(focus) = w.focused(cx) {
-                menu.action_context(focus)
-            } else {
-                menu
-            };
-            popup_items(menu, &entries, w, cx)
-        })
+    let desktop = cx.weak_entity();
+    let edit_name = tr("编辑");
+    div()
+        .id("application-menu-bar")
+        .role(Role::MenuBar)
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .overflow_x_scroll()
+        .h(px(30.))
+        .px_2()
+        .bg(chrome(cx))
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .children(
+            app_menus(Menu::new(edit_name))
+                .into_iter()
+                .map(move |entry| {
+                    let entry = entry.owned();
+                    let is_edit = entry.name == edit_name;
+                    let desktop = desktop.clone();
+                    Button::new(SharedString::from(format!(
+                        "application-menu:{}",
+                        entry.name
+                    )))
+                    .ghost()
+                    .small()
+                    .label(entry.name.clone())
+                    .dropdown_menu(move |menu, w, cx| {
+                        let Some(desktop) = desktop.upgrade() else {
+                            return menu;
+                        };
+                        let desktop = desktop.read(cx);
+                        let page = desktop.active.map(|i| desktop.tabs[i].read(cx));
+                        let focus = match page {
+                            Some(page)
+                                if !page.focus.contains_focused(w, cx)
+                                    && !(is_edit && desktop.session_name_focused(w, cx)) =>
+                            {
+                                page.focus.clone()
+                            }
+                            _ => w.focused(cx).unwrap_or_else(|| desktop.focus.clone()),
+                        };
+                        let entries = if is_edit {
+                            edit_group(&desktop.edit_items(page, w, cx), false)
+                                .owned()
+                                .items
+                        } else {
+                            entry.items.clone()
+                        };
+                        popup_items(menu.action_context(focus.clone()), entries, &focus, w, cx)
+                    })
+                }),
+        )
 }
 
 fn popup_items(
     mut menu: gpui_kit::component::menu::PopupMenu,
-    entries: &[Item],
+    entries: Vec<OwnedMenuItem>,
+    focus: &FocusHandle,
     w: &mut Window,
     cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
     use gpui_kit::component::menu::PopupMenuItem;
     for entry in entries {
         menu = match entry {
-            Item::Separator => menu.separator(),
-            Item::Group(title, items) => {
-                let items = items.clone();
-                menu.submenu(*title, w, cx, move |submenu, w, cx| {
-                    popup_items(submenu, &items, w, cx)
+            OwnedMenuItem::Separator => menu.separator(),
+            OwnedMenuItem::Submenu(group) => {
+                let focus = focus.clone();
+                menu.submenu(group.name, w, cx, move |submenu, w, cx| {
+                    popup_items(submenu, group.items.clone(), &focus, w, cx)
                 })
             }
-            Item::Command(label, cmd, enabled) => menu.item(
-                PopupMenuItem::new(*label)
-                    .disabled(!enabled)
-                    .action(menu_action(*cmd)),
-            ),
+            OwnedMenuItem::Action {
+                name,
+                action,
+                disabled,
+                checked,
+                ..
+            } => {
+                let available = w.is_action_available_in(action.as_ref(), focus, cx);
+                menu.item(
+                    PopupMenuItem::new(name)
+                        .disabled(disabled || !available)
+                        .checked(checked)
+                        .action(action),
+                )
+            }
+            OwnedMenuItem::SystemMenu(_) => menu,
         };
     }
     menu
