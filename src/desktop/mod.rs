@@ -1,12 +1,16 @@
 //! GPUI desktop entry point. A tab owns its editors and its background work.
+mod document_import;
 mod edit_menu;
 mod engine;
 mod formats;
 mod grid;
+mod importance;
+mod inspect;
 mod locale;
 mod page;
 mod settings;
 mod surface;
+mod table_import;
 mod tabs;
 mod windows;
 use locale::tr;
@@ -91,8 +95,10 @@ struct Spec {
     out: String,
     opts: ViewOptions,
     replacements: Vec<[String; 2]>,
+    importance: importance::Importance,
     includes: Vec<String>,
     excludes: Vec<String>,
+    folder: crate::fsscan::FolderRules,
     member: [String; 2],
     #[serde(skip)]
     initial_text: Option<[String; 2]>,
@@ -102,10 +108,13 @@ struct Spec {
     uncached: bool,
     detect_moves: Option<bool>,
     csv_key: Option<String>,
+    table_rules: formats::TableRules,
+    table_parts: [usize; 2],
     needle: String,
     opening_line: Option<u32>,
     hex_mode: hex_mode::HexValueMode,
     hex_decimal: bool,
+    hex_align: bool,
     image: formats::ImageOptions,
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -176,6 +185,13 @@ impl Spec {
             ..Default::default()
         };
         let paths = spec.paths();
+        let archive = |path: &str| {
+            if path.is_empty() {
+                Some(String::new())
+            } else {
+                crate::vfs::archive_spec(path)
+            }
+        };
         if paths.iter().any(|p| crate::vfs::is_remote(p)) {
             spec.kind = Kind::Dir;
             if let Some(path) = crate::vfs::archive_spec(&spec.left) {
@@ -188,20 +204,31 @@ impl Spec {
             && (paths[1].is_empty() || Path::new(paths[1]).is_dir())
         {
             spec.kind = Kind::Dir
-        } else if let [Some(l), Some(r)] = paths.map(crate::vfs::archive_spec) {
+        } else if let [Some(l), Some(r)] = [crate::vfs::archive_spec(paths[0]), archive(paths[1])] {
             spec.kind = Kind::Dir;
             spec.left = l;
             spec.right = r;
-        } else if paths.iter().all(|p| crate::csvcmp::is_csv_file(p)) {
+        } else if crate::csvcmp::is_csv_file(paths[0])
+            && (paths[1].is_empty() || crate::csvcmp::is_csv_file(paths[1]))
+            || paths
+                .iter()
+                .any(|p| table_import::kind(p) == Some(table_import::Kind::Workbook))
+                && paths.iter().all(|p| {
+                    p.is_empty() || crate::csvcmp::is_csv_file(p) || table_import::kind(p).is_some()
+                })
+        {
             spec.kind = Kind::Csv
-        } else if paths
-            .iter()
-            .all(|p| matches!(ext(p).as_str(), "mp3" | "wav" | "flac"))
+        } else if !paths[0].is_empty()
+            && paths.iter().all(|p| {
+                matches!(
+                    ext(p).as_str(),
+                    "mp3" | "wav" | "flac" | "ogg" | "oga" | "aac" | "m4a"
+                ) || p.is_empty()
+            })
         {
             spec.kind = Kind::Media
-        } else if paths
-            .iter()
-            .all(|p| !p.is_empty() && crate::imgcmp::is_image_file(p))
+        } else if crate::imgcmp::is_image_file(paths[0])
+            && (paths[1].is_empty() || crate::imgcmp::is_image_file(paths[1]))
         {
             spec.kind = Kind::Image
         }
@@ -242,16 +269,36 @@ fn ext(p: &str) -> String {
         .unwrap_or("")
         .to_ascii_lowercase()
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Workspace {
+    #[serde(flatten)]
+    main: WorkspaceWindow,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    windows: Vec<WorkspaceWindow>,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct WorkspaceWindow {
     tabs: Vec<Spec>,
+    active: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    home: bool,
 }
-fn load_workspace(path: &str) -> anyhow::Result<Vec<Spec>> {
-    Ok(toml::from_str::<Workspace>(&std::fs::read_to_string(path)?)?.tabs)
+impl From<Vec<Spec>> for WorkspaceWindow {
+    fn from(tabs: Vec<Spec>) -> Self {
+        Self {
+            tabs,
+            ..Default::default()
+        }
+    }
 }
-fn initial(args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
-    if let Some(path) = &args.workspace {
-        return load_workspace(path);
+fn load_workspace(path: &str) -> anyhow::Result<Workspace> {
+    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+}
+fn command_line_specs(args: &GuiArgs) -> Vec<Spec> {
+    if !args.open.is_empty() {
+        return file_manager_specs(&args.open);
     }
     let mut s = Spec::default();
     if let Some(m) = args.merge.as_ref().or(args.merge_dir.as_ref()) {
@@ -273,7 +320,7 @@ fn initial(args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
     } else if let Some(l) = &args.left {
         s = Spec::pair(l.clone(), args.right.clone().unwrap_or_default())
     } else {
-        return Ok(vec![]);
+        return vec![];
     }
     s.opts = ViewOptions {
         ignore_whitespace: args.ignore_whitespace,
@@ -282,7 +329,22 @@ fn initial(args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
         ignore_crlf: args.ignore_crlf,
         ignore_lines: args.ignore_lines.clone(),
     };
-    Ok(vec![s])
+    vec![s]
+}
+
+fn file_manager_specs(paths: &[String]) -> Vec<Spec> {
+    paths
+        .chunks(2)
+        .map(|pair| Spec::pair(pair[0].clone(), pair.get(1).cloned().unwrap_or_default()))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn file_url_paths(urls: &[String]) -> Vec<String> {
+    urls.iter()
+        .filter_map(|s| url::Url::parse(s).ok()?.to_file_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 fn chrome(cx: &App) -> Hsla {
     if cx.theme().is_dark() {
@@ -341,7 +403,7 @@ struct Desktop {
     choosing: bool,
 }
 impl Desktop {
-    fn new(specs: Vec<Spec>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(saved: impl Into<WorkspaceWindow>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let sessions = Self::stored_sessions();
@@ -358,9 +420,7 @@ impl Desktop {
             session_edit: false,
             choosing: false,
         };
-        for s in specs {
-            this.open(s, window, cx);
-        }
+        this.restore_window(saved.into(), window, cx);
         window
             .observe_window_appearance(|w, cx| {
                 if cx
@@ -668,28 +728,25 @@ impl Desktop {
         }
         self.choosing = true;
         let job = if save {
-            let tabs = self
-                .tabs
-                .iter()
-                .map(|t| &t.read(cx).spec)
-                .filter(|s| s.initial_text.is_none())
-                .cloned()
-                .collect();
+            let workspace = Workspace {
+                main: self.snapshot(cx),
+                windows: windows::workspace_peers(w.window_handle(), cx),
+            };
             let prompt = cx.prompt_for_new_path(
                 &std::env::current_dir().unwrap_or_default(),
                 Some("bcr-workspace.toml"),
             );
             cx.spawn(async move |_, _| {
                 if let Some(path) = prompt.await?? {
-                    std::fs::write(path, toml::to_string_pretty(&Workspace { tabs })?)?;
+                    std::fs::write(path, toml::to_string_pretty(&workspace)?)?;
                 }
-                anyhow::Ok(vec![])
+                anyhow::Ok(None)
             })
         } else {
             let prompt = pick(false, tr("打开工作空间…"), cx);
             cx.spawn(async move |_, _| match prompt.await {
-                Some(path) => load_workspace(&path),
-                None => Ok(vec![]),
+                Some(path) => load_workspace(&path).map(Some),
+                None => Ok(None),
             })
         };
         cx.spawn_in(w, async move |owner, cx| {
@@ -697,11 +754,11 @@ impl Desktop {
             let _ = owner.update_in(cx, |p, w, cx| {
                 p.choosing = false;
                 match result {
-                    Ok(tabs) => {
-                        for spec in tabs {
-                            p.open(spec, w, cx)
-                        }
+                    Ok(Some(workspace)) => {
+                        p.restore_window(workspace.main, w, cx);
+                        windows::restore_peers(workspace.windows, w.window_handle(), cx);
                     }
+                    Ok(None) => {}
                     Err(e) => drop(w.prompt(
                         PromptLevel::Critical,
                         &e.to_string(),
@@ -713,6 +770,40 @@ impl Desktop {
             });
         })
         .detach();
+    }
+    fn snapshot(&self, cx: &App) -> WorkspaceWindow {
+        let mut active = None;
+        let mut tabs = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let spec = &tab.read(cx).spec;
+            if spec.initial_text.is_some() {
+                continue;
+            }
+            if self.active == Some(i) {
+                active = Some(tabs.len());
+            }
+            tabs.push(spec.clone());
+        }
+        WorkspaceWindow {
+            tabs,
+            active,
+            home: self.active.is_none(),
+        }
+    }
+    fn restore_window(&mut self, saved: WorkspaceWindow, w: &mut Window, cx: &mut Context<Self>) {
+        let start = self.tabs.len();
+        if !saved.tabs.is_empty() {
+            self.active = start.checked_sub(1);
+            for spec in saved.tabs {
+                self.open(spec, w, cx);
+            }
+            if let Some(i) = saved.active.filter(|i| *i < self.tabs.len() - start) {
+                self.select(Some(start + i), w, cx);
+            }
+        }
+        if saved.home {
+            self.select(None, w, cx);
+        }
     }
     fn home(&self, w: &Window, cx: &Context<Self>) -> Div {
         let width = w.viewport_size().width;
@@ -1128,85 +1219,99 @@ pub fn run(args: &GuiArgs) -> i32 {
     let startup = settings::StartupLanguage(crate::i18n::current());
     let settings = settings::Settings::load();
     settings.set_startup_options();
-    let (specs, warning) = match settings.initial_tabs(args) {
+    let (workspace, warning) = match settings.initial_workspace(args) {
         Ok(s) => (s, None),
         Err(e) if args.workspace.is_none() && settings.has_startup_workspace() => {
-            (vec![], Some(e.to_string()))
+            (Workspace::default(), Some(e.to_string()))
         }
         Err(e) => {
             eprintln!("bcr: {e}");
             return 2;
         }
     };
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.set_global(startup);
-            cx.set_global(settings);
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new(
-                    if cfg!(target_os = "macos") {
-                        "cmd-,"
-                    } else {
-                        "ctrl-,"
-                    },
-                    Preferences,
-                    None,
-                ),
-                KeyBinding::new("f7", NextDiff, None),
-                KeyBinding::new("shift-f7", PreviousDiff, None),
-                KeyBinding::new("ctrl-shift-left", CopyLeft, None),
-                KeyBinding::new("ctrl-shift-right", CopyRight, None),
-            ]);
-            #[cfg(target_os = "macos")]
-            cx.bind_keys([
-                KeyBinding::new("cmd-t", NewTab, None),
-                KeyBinding::new("cmd-o", OpenFiles, None),
-                KeyBinding::new("cmd-n", NewWindow, None),
-                KeyBinding::new("cmd-alt-s", SaveSession, None),
-                KeyBinding::new("cmd-shift-w", CloseOtherTabs, None),
-                KeyBinding::new("cmd-shift-[", PreviousTab, None),
-                KeyBinding::new("cmd-shift-]", NextTab, None),
-                KeyBinding::new("cmd-g", FindNext, None),
-                KeyBinding::new("cmd-shift-g", FindPrevious, None),
-                KeyBinding::new("cmd-l", GoToLine, None),
-                KeyBinding::new("cmd-w", CloseTab, None),
-                KeyBinding::new("cmd-s", SaveFile, None),
-                KeyBinding::new("cmd-shift-s", SaveAs, None),
-                KeyBinding::new("cmd-r", RefreshView, None),
-                KeyBinding::new("cmd-f", FindInPage, None),
-            ]);
-            edit_menu::shortcuts(cx);
-            if cx.platform_info().is_mac() {
-                edit_menu::sync_native(None, false, cx);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    #[cfg(target_os = "macos")]
+    let (send_files, mut open_files) = tokio::sync::mpsc::unbounded_channel();
+    #[cfg(target_os = "macos")]
+    app.on_open_urls(move |urls| {
+        let paths = file_url_paths(&urls);
+        if !paths.is_empty() {
+            let _ = send_files.send(paths);
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_global(startup);
+        cx.set_global(settings);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new(
+                if cfg!(target_os = "macos") {
+                    "cmd-,"
+                } else {
+                    "ctrl-,"
+                },
+                Preferences,
+                None,
+            ),
+            KeyBinding::new("f7", NextDiff, None),
+            KeyBinding::new("shift-f7", PreviousDiff, None),
+            KeyBinding::new("ctrl-shift-left", CopyLeft, None),
+            KeyBinding::new("ctrl-shift-right", CopyRight, None),
+        ]);
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([
+            KeyBinding::new("cmd-t", NewTab, None),
+            KeyBinding::new("cmd-o", OpenFiles, None),
+            KeyBinding::new("cmd-n", NewWindow, None),
+            KeyBinding::new("cmd-alt-s", SaveSession, None),
+            KeyBinding::new("cmd-shift-w", CloseOtherTabs, None),
+            KeyBinding::new("cmd-shift-[", PreviousTab, None),
+            KeyBinding::new("cmd-shift-]", NextTab, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-l", GoToLine, None),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-s", SaveFile, None),
+            KeyBinding::new("cmd-shift-s", SaveAs, None),
+            KeyBinding::new("cmd-r", RefreshView, None),
+            KeyBinding::new("cmd-f", FindInPage, None),
+        ]);
+        edit_menu::shortcuts(cx);
+        settings::Settings::bind_shortcuts(cx);
+        if cx.platform_info().is_mac() {
+            edit_menu::sync_native(None, false, cx);
+        }
+        cx.on_action(|_: &Quit, cx| windows::quit(cx));
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
             }
-            cx.on_action(|_: &Quit, cx| windows::quit(cx));
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            let main_window = windows::open_desktop(specs, cx);
-            cx.spawn(async move |cx| {
-                let (handle, _) = main_window.await?;
-                if let Some(message) = warning {
-                    handle.update(cx, |_, w, cx| {
-                        drop(w.prompt(
-                            PromptLevel::Warning,
-                            tr("打开工作空间…"),
-                            Some(&message),
-                            &[tr("关闭")],
-                            cx,
-                        ))
-                    })?;
-                }
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
-        });
+        })
+        .detach();
+        let main_window = windows::open_workspace_window(workspace.main, cx);
+        cx.spawn(async move |cx| {
+            let (handle, _) = main_window.await?;
+            cx.update(|cx| windows::restore_peers(workspace.windows, handle, cx));
+            if let Some(message) = warning {
+                handle.update(cx, |_, w, cx| {
+                    drop(w.prompt(
+                        PromptLevel::Warning,
+                        tr("打开工作空间…"),
+                        Some(&message),
+                        &[tr("关闭")],
+                        cx,
+                    ))
+                })?;
+            }
+            #[cfg(target_os = "macos")]
+            while let Some(paths) = open_files.recv().await {
+                cx.update(|cx| windows::open_external(paths, cx));
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    });
     0
 }
 

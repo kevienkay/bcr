@@ -40,10 +40,7 @@ fn parse_url(rest: &str) -> io::Result<(String, Option<String>, Option<String>, 
         ));
     };
     let rest = rest.trim_end_matches('/');
-    let (auth, host_port_path) = match rest.rsplit_once('@') {
-        Some((a, rest)) => (Some(a), rest),
-        None => (None, rest),
-    };
+    let (auth, host_port_path) = super::split_auth(rest);
     let (host_part, path) = match host_port_path.find('/') {
         Some(i) => (&host_port_path[..i], &host_port_path[i..]),
         None => (host_port_path, "/"),
@@ -115,7 +112,7 @@ impl WebdavVfs {
         // 根 URL：确保尾斜杠
         let root = format!("{}{}/", base, path.trim_end_matches('/'));
         Ok(WebdavVfs {
-            desc: format!("webdav://{}", rest),
+            desc: format!("{base}{path}"),
             client,
             root,
         })
@@ -123,22 +120,23 @@ impl WebdavVfs {
 
     /// 拼接子资源 URL（rel 相对 root）
     fn url(&self, rel: &str) -> String {
-        if rel.is_empty() {
-            self.root.clone()
-        } else {
-            // 逐段拼接避免路径穿越（拒绝 ..）
-            if rel.split('/').any(|s| s == "..") {
-                return self.root.clone();
-            }
-            format!("{}{}", self.root, rel)
+        if rel.split('/').any(|s| s == "..") {
+            return self.root.clone();
         }
+        let path = rel
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{}{path}", self.root)
     }
 
     /// PROPFIND depth=1 列出目录：返回 (名称, 是否目录, 大小, mtime)
     fn list_dir(&self, url: &str) -> io::Result<Vec<(String, bool, u64, SystemTime)>> {
+        let url = format!("{}/", url.trim_end_matches('/'));
         let resp = self
             .client
-            .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url)
+            .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
             .header("Depth", "1")
             .header("Content-Type", "application/xml")
             .body(b"<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>".to_vec())
@@ -153,37 +151,31 @@ impl WebdavVfs {
         let bytes = resp
             .bytes()
             .map_err(|e| io::Error::other(format!("读取 PROPFIND 响应失败: {e}")))?;
-        parse_multistatus(&bytes, &self.root)
+        parse_multistatus(&bytes, &url)
     }
 
     /// 递归扫描目录
     fn scan_rec(
         &self,
-        url: &str,
-        root: &str,
+        dir: &str,
         filter: &Filter,
         out: &mut BTreeMap<String, FileMeta>,
     ) -> io::Result<()> {
-        let entries = self.list_dir(url)?;
+        let entries = self.list_dir(&self.url(dir))?;
         for (name, is_dir, size, mtime) in entries {
             if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
-            let rel = if url == root {
-                name.clone()
+            let rel = if dir.is_empty() {
+                name
             } else {
-                format!(
-                    "{}/{}",
-                    url.trim_start_matches(root).trim_start_matches('/'),
-                    name
-                )
+                format!("{dir}/{name}")
             };
-            let rel = rel.trim_start_matches('/').to_string();
             if is_dir {
                 if filter.is_excluded(&rel) || filter.is_excluded(&format!("{rel}/")) {
                     continue;
                 }
-                self.scan_rec(&self.url(&rel), root, filter, out)?;
+                self.scan_rec(&rel, filter, out)?;
             } else if filter.accept(&rel) {
                 out.insert(
                     rel,
@@ -202,6 +194,8 @@ impl WebdavVfs {
 
 /// 解析 PROPFIND 207 Multi-Status 响应：提取每个条目的 href（最后一段）与属性
 fn parse_multistatus(data: &[u8], root: &str) -> io::Result<Vec<(String, bool, u64, SystemTime)>> {
+    let root = reqwest::Url::parse(root).map_err(io::Error::other)?;
+    let root_path = percent_decode(root.path()).trim_end_matches('/').to_owned();
     let mut out: Vec<(String, bool, u64, SystemTime)> = Vec::new();
     let mut reader = quick_xml::Reader::from_reader(data);
     let mut buf = Vec::new();
@@ -252,15 +246,17 @@ fn parse_multistatus(data: &[u8], root: &str) -> io::Result<Vec<(String, bool, u
                     "href" => {
                         let href = text.trim().to_string();
                         // 取 URL 最后一段作为名称（解码 %20 等；目录结尾斜杠先去掉）
-                        let decoded = percent_decode(&href);
-                        let trimmed = decoded.trim_end_matches('/');
-                        // 根目录自身（href == root）→ 空名，扫描时跳过
-                        let seg = if trimmed == root.trim_end_matches('/') {
-                            String::new()
-                        } else {
-                            trimmed.rsplit('/').next().unwrap_or("").to_string()
-                        };
-                        cur_href = Some(seg);
+                        cur_href = root.join(&href).ok().and_then(|item| {
+                            let item = percent_decode(item.path());
+                            let item = item.trim_end_matches('/');
+                            let rest = item.strip_prefix(&root_path)?;
+                            if rest.is_empty() {
+                                return Some(String::new());
+                            }
+                            let child = rest.strip_prefix('/')?;
+                            (!child.contains('/') && !matches!(child, "." | ".."))
+                                .then(|| child.to_owned())
+                        });
                     }
                     "resourcetype" => in_resourcetype = false,
                     "collection" => in_collection = false,
@@ -293,8 +289,20 @@ fn parse_multistatus(data: &[u8], root: &str) -> io::Result<Vec<(String, bool, u
         buf.clear();
     }
     let _ = (in_resourcetype, in_collection, in_size, in_mtime);
-    let _ = root;
     Ok(out)
+}
+
+pub fn encode_segment(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// 极简 base64 编码（Basic Auth 用；避免引入额外依赖）
@@ -396,13 +404,21 @@ fn parse_http_date(s: &str) -> Option<SystemTime> {
 }
 
 impl Vfs for WebdavVfs {
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .list_dir(&self.root)?
+            .into_iter()
+            .filter(|(_, is_dir, _, _)| *is_dir)
+            .map(|(name, _, _, _)| name)
+            .collect())
+    }
     fn describe(&self) -> String {
         self.desc.clone()
     }
 
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {
         let mut map = BTreeMap::new();
-        self.scan_rec(&self.root, &self.root, filter, &mut map)?;
+        self.scan_rec("", filter, &mut map)?;
         Ok(map)
     }
 
@@ -563,6 +579,10 @@ mod tests {
         let v = WebdavVfs::connect("webdav://user@host/root").unwrap();
         assert_eq!(v.url("a.txt"), "http://host:80/root/a.txt");
         assert_eq!(v.url("sub/b.txt"), "http://host:80/root/sub/b.txt");
+        assert_eq!(
+            v.url("sub/a #?.txt"),
+            "http://host:80/root/sub/a%20%23%3F.txt"
+        );
         assert_eq!(v.url(""), "http://host:80/root/");
         // 拒绝路径穿越
         assert_eq!(v.url("../evil"), "http://host:80/root/");
@@ -588,7 +608,7 @@ mod tests {
         let xml = br#"<?xml version="1.0"?>
 <d:multistatus xmlns:d="DAV:">
   <d:response>
-    <d:href>http://host/root/</d:href>
+    <d:href>/root/</d:href>
     <d:propstat><d:prop>
       <d:resourcetype><d:collection/></d:resourcetype>
     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
@@ -602,7 +622,7 @@ mod tests {
     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
   </d:response>
   <d:response>
-    <d:href>http://host/root/sub/</d:href>
+    <d:href>/root/sub%20%23/</d:href>
     <d:propstat><d:prop>
       <d:resourcetype><d:collection/></d:resourcetype>
     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
@@ -618,7 +638,7 @@ mod tests {
         assert!(!entries[1].1);
         assert_eq!(entries[1].2, 1234);
         // 子目录
-        assert_eq!(entries[2].0, "sub");
+        assert_eq!(entries[2].0, "sub #");
         assert!(entries[2].1);
     }
 }

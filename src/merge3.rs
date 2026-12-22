@@ -186,11 +186,11 @@ pub fn build_merge3_plan(
                     });
                     stats.merged += 1;
                 } else {
-                    // 二进制冲突：复制 LEFT 版本并标记冲突
+                    // Use an available side for the unresolved output.
                     plan.push(Merge3PlanItem {
                         rel: rel.clone(),
                         op: "copy".into(),
-                        from: Some("left".into()),
+                        from: Some(if left.exists(rel)? { "left" } else { "right" }.into()),
                         conflicted: true,
                     });
                     stats.conflicts += 1;
@@ -240,6 +240,7 @@ pub fn execute_plan(
                     _ => left,
                 };
                 src.copy_to(&item.rel, out)?;
+                conflicts += usize::from(item.conflicted);
             }
             "merge" => {
                 let b = base.read(&item.rel)?;

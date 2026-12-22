@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::component::{
+    button::{Button, ButtonVariants},
     menu::{ContextMenuExt, PopupMenuItem},
     Disableable,
 };
@@ -93,7 +94,27 @@ impl Page {
         }
         std::mem::swap(&mut self.spec.left, &mut self.spec.right);
         self.spec.member.swap(0, 1);
+        self.spec.table_parts.swap(0, 1);
         for rule in &mut self.spec.replacements {
+            rule.swap(0, 1);
+        }
+        for rule in self
+            .spec
+            .folder
+            .pairs
+            .iter_mut()
+            .chain(&mut self.spec.folder.extensions)
+        {
+            rule.swap(0, 1);
+        }
+        if let Some(table) = &self.grid.data.table {
+            if self.spec.table_rules.by_name || !self.spec.table_rules.mapping.is_empty() {
+                self.spec.csv_key = table
+                    .keys(self.spec.csv_key.as_deref(), &self.spec.table_rules)
+                    .map(|keys| keys[1].clone());
+            }
+        }
+        for rule in &mut self.spec.table_rules.mapping {
             rule.swap(0, 1);
         }
         if let Some(text) = &mut self.spec.initial_text {
@@ -107,7 +128,14 @@ impl Page {
         }
         match self.spec.kind {
             Kind::Csv | Kind::Hex => {
-                self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty)
+                self.grid.cursor.is_some()
+                    && self.spec.member.iter().all(String::is_empty)
+                    && !self
+                        .grid
+                        .data
+                        .table
+                        .as_ref()
+                        .is_some_and(|table| table.read_only())
             }
             Kind::Dir => !self.grid.selected.is_empty() && !self.spec.paths().contains(&""),
             Kind::Diff => {
@@ -603,14 +631,32 @@ impl Page {
                                         }
                                     })),
                             )
+                            .when(matches!(k, Kind::Dir | Kind::Sync), |d| {
+                                d.child(
+                                    Button::new(("remote-path", side))
+                                        .label(tr("远程…"))
+                                        .ghost()
+                                        .small()
+                                        .on_click(cx.listener(move |p, _, w, cx| {
+                                            p.browse_remote(side, w, cx)
+                                        })),
+                                )
+                            })
                             .when(
                                 self.editable()
                                     || matches!(k, Kind::Csv | Kind::Hex)
-                                        && self.spec.member.iter().all(String::is_empty),
+                                        && self.spec.member.iter().all(String::is_empty)
+                                        && !self
+                                            .grid
+                                            .data
+                                            .table
+                                            .as_ref()
+                                            .is_some_and(|table| table.read_only()),
                                 |d| {
                                     d.child(
                                         div()
                                             .id(("save", side))
+                                            .test_support()
                                             .rounded_md()
                                             .p_2()
                                             .cursor_pointer()
@@ -734,7 +780,10 @@ impl Page {
         let selected = self.grid.selected.contains(&i);
         let gap = i > 0 && row != self.grid.visible[i - 1] + 1;
         let tag = pair.left.map_or(Tag::Insert, |line| model.tags[0][line]);
+        let unimportant =
+            !model.hide_unimportant && pair.left.is_some_and(|line| model.unimportant[0][line]);
         let color = match tag {
+            Tag::Equal if unimportant => rgb(0x4586c6).into(),
             Tag::Equal => t.border,
             Tag::Delete => rgb(0xe15d52).into(),
             Tag::Insert => rgb(0x27996a).into(),
@@ -749,7 +798,9 @@ impl Page {
             .items_center()
             .border_l_2()
             .border_color(color)
-            .when(tag != Tag::Equal, |d| d.bg(color.opacity(0.14)))
+            .when(tag != Tag::Equal || unimportant, |d| {
+                d.bg(color.opacity(0.14))
+            })
             .when(gap, |d| d.border_t_1().border_color(t.muted_foreground))
             .when(selected, |d| d.bg(rgb(0x3485eb).opacity(0.24)))
             .when(!selected, |d| d.hover(|d| d.bg(t.accent)))
@@ -1035,9 +1086,9 @@ impl Page {
                     .border_r_1()
                     .border_color(t.border);
                 if let Some(table) = &self.grid.data.table {
+                    let readonly = table.read_only();
                     let row = self.grid.visible[i];
                     let columns = self.grid.data.table_columns.as_ref();
-                    let headings = &table.tables[side].headers;
                     let cells = table.cells(side, row).unwrap_or_default();
                     let changed = row
                         .checked_sub(1)
@@ -1049,9 +1100,21 @@ impl Page {
                         .px_0()
                         .when(row == 0 && !selected, |d| d.bg(chrome(cx)))
                         .children(
-                            (0..headings.len().max(cells.len()))
-                                .filter(|j| columns.is_none_or(|cols| cols.contains(j)))
-                                .map(|col| {
+                            table
+                                .display_columns()
+                                .iter()
+                                .enumerate()
+                                .filter(|(slot, _)| columns.is_none_or(|cols| cols.contains(slot)))
+                                .map(|(slot, pair)| {
+                                    let Some(col) = pair[side] else {
+                                        return div()
+                                            .h_full()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .border_r_1()
+                                            .border_color(t.border)
+                                            .into_any_element();
+                                    };
                                     let value = cells.get(col).cloned().unwrap_or_default();
                                     div()
                                         .id(("cell", side * 1_000_000 + col))
@@ -1063,7 +1126,7 @@ impl Page {
                                         .border_r_1()
                                         .border_color(t.border)
                                         .when(row == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                        .when(!selected && changed.contains(&col), |d| {
+                                        .when(!selected && changed.contains(&slot), |d| {
                                             d.bg(rgb(0xd79522).opacity(0.18))
                                         })
                                         .when(self.selected_cell == Some((row, side, col)), |d| {
@@ -1087,7 +1150,7 @@ impl Page {
                                                     return;
                                                 }
                                                 p.selected_cell = Some((row, side, col));
-                                                if e.click_count == 1 {
+                                                if e.click_count == 1 || readonly {
                                                     p.focus.focus(w, cx);
                                                     let m = e.modifiers;
                                                     p.grid.select(
@@ -1120,6 +1183,7 @@ impl Page {
                                                 cx.notify();
                                             }),
                                         )
+                                        .into_any_element()
                                 }),
                         );
                 }
@@ -1341,7 +1405,7 @@ impl Render for Page {
             .min_h_0()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::keys))
-            .on_action(cx.listener(|p, _: &ExportReport, _, cx| p.report(cx)))
+            .on_action(cx.listener(|p, _: &ExportReport, w, cx| p.report(w, cx)))
             .key_context(self.edit_context())
             .on_action(cx.listener(|p, a: &edit_menu::EditAction, w, cx| p.run_edit(a.0, w, cx)))
             .on_action(
@@ -1388,7 +1452,14 @@ impl Render for Page {
                     .on_action(cx.listener(|this, _: &NextDiff, _, cx| this.navigate(true, cx)))
             })
             .when(
-                self.editable() || matches!(self.spec.kind, Kind::Csv | Kind::Hex),
+                self.editable()
+                    || matches!(self.spec.kind, Kind::Csv | Kind::Hex)
+                        && !self
+                            .grid
+                            .data
+                            .table
+                            .as_ref()
+                            .is_some_and(|table| table.read_only()),
                 |d| {
                     d.on_action(
                         cx.listener(|this, _: &SaveFile, _, cx| this.save(this.side, false, cx)),
@@ -1446,7 +1517,14 @@ impl Render for Page {
             .child(self.toolbar(cx))
             .when(self.rules_open, |d| d.child(self.rules_bar(cx)))
             .when(
-                self.operations || matches!(self.spec.kind, Kind::Sync | Kind::FindFiles),
+                self.operations
+                    || matches!(self.spec.kind, Kind::Sync | Kind::FindFiles)
+                    || self
+                        .grid
+                        .data
+                        .table
+                        .as_ref()
+                        .is_some_and(|table| table.read_only()),
                 |d| d.child(self.advanced_bar(cx)),
             )
             .when(self.find, |d| {
@@ -1556,6 +1634,16 @@ impl Render for Page {
                     .bg(chrome(cx))
                     .child(summary)
                     .child(div().flex_1().truncate().child(self.status.clone()))
+                    .when(!self.sync_failures.is_empty(), |d| {
+                        use gpui_kit::component::button::{Button, ButtonVariants};
+                        d.child(
+                            Button::new("sync-failures")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("查看失败详情"))
+                                .on_click(cx.listener(|p, _, w, cx| p.show_sync_failures(w, cx))),
+                        )
+                    })
                     .when(self.dirty(), |d| d.child(format!("● {}", tr("未保存"))))
                     .when(!self.grid.selected.is_empty(), |d| {
                         d.child(format!("{} {}", tr("选中"), self.grid.selected.len()))

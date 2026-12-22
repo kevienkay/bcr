@@ -154,11 +154,8 @@ impl Page {
                                                 }
                                                 let input = crate::vfs::archive_spec(input)
                                                     .unwrap_or_else(|| input.into());
-                                                if index == 0 {
-                                                    p.spec.left = input
-                                                } else {
-                                                    p.spec.right = input
-                                                }
+                                                p.set_side_path(index, input, w, cx);
+                                                return;
                                             }
                                             2 => p.spec.includes = rules(),
                                             3 => p.spec.excludes = rules(),
@@ -211,11 +208,82 @@ impl Page {
                     );
                 }
             }
+            Kind::FolderMerge => {
+                for (id, label, choice) in [
+                    ("folder-accept-left", "采用选中项左侧", Some("left")),
+                    ("folder-accept-right", "采用选中项右侧", Some("right")),
+                    ("folder-accept-delete", "从结果移除选中项", Some("delete")),
+                    ("folder-accept-auto", "恢复选中项自动合并", None),
+                ] {
+                    bar = bar.child(chip(id, label, cx).on_click(cx.listener(
+                        move |p, _, _, cx| {
+                            p.resolve_folder_item(choice, cx);
+                        },
+                    )));
+                }
+            }
             Kind::Csv | Kind::Hex => {
+                if kind == Kind::Hex {
+                    bar = bar.child(
+                        chip("hex-align", "按内容对齐", cx)
+                            .selected(self.spec.hex_align)
+                            .on_click(
+                                cx.listener(|p, _, _, cx| p.grid_edit(EditGrid::HexAlign, cx)),
+                            ),
+                    );
+                }
+                let table_readonly = self
+                    .grid
+                    .data
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.read_only());
+                if let Some(table) = &self.grid.data.table {
+                    use gpui_kit::component::button::{Button, ButtonVariants};
+                    for side in 0..2 {
+                        let parts = table.parts[side]
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .collect::<Vec<_>>();
+                        let selected =
+                            self.spec.table_parts[side].min(parts.len().saturating_sub(1));
+                        let Some(name) = parts.get(selected) else {
+                            continue;
+                        };
+                        let button =
+                            Button::new(("table-part", side))
+                                .ghost()
+                                .small()
+                                .label(format!(
+                                    "{} · {name}",
+                                    tr(if side == 0 { "左侧" } else { "右侧" })
+                                ));
+                        let owner = command.clone();
+                        bar = bar.child(button.dropdown_menu(move |mut menu, _, _| {
+                            for (index, name) in parts.iter().enumerate() {
+                                let page = owner.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(index == selected)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = page.update(cx, |p, cx| {
+                                                p.grid_edit(EditGrid::CsvPart(side, index), cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }));
+                    }
+                }
                 let commands = if kind == Kind::Csv {
                     vec![
                         ("应用主键（列名或从 0 开始的索引）", EditGrid::CsvKey),
                         ("隐藏 / 显示相同列", EditGrid::CsvColumns),
+                        ("切换按列名对齐", EditGrid::CsvByName),
+                        ("应用列映射（左列名=右列名）", EditGrid::CsvMap),
+                        ("应用忽略列（以逗号分隔）", EditGrid::CsvIgnore),
+                        ("应用数值容差", EditGrid::CsvTolerance),
                         ("修改单元格（列号=内容）", EditGrid::SetCell),
                         ("插入行", EditGrid::InsertRow),
                         ("删除选中行", EditGrid::DeleteRow),
@@ -234,11 +302,28 @@ impl Page {
                 };
                 bar = bar.child(chip("data-commands", "查看与编辑", cx).dropdown_menu(
                     move |mut menu, _, _| {
-                        for (label, op) in commands.iter().copied().chain([
-                            ("复制选中行到剪贴板", EditGrid::Clipboard),
-                            ("复制到左侧", EditGrid::CopyRow(0)),
-                            ("复制到右侧", EditGrid::CopyRow(1)),
-                        ]) {
+                        for (label, op) in commands
+                            .iter()
+                            .copied()
+                            .chain([
+                                ("复制选中行到剪贴板", EditGrid::Clipboard),
+                                ("复制到左侧", EditGrid::CopyRow(0)),
+                                ("复制到右侧", EditGrid::CopyRow(1)),
+                            ])
+                            .filter(|(_, op)| {
+                                !table_readonly
+                                    || matches!(
+                                        op,
+                                        EditGrid::CsvKey
+                                            | EditGrid::CsvColumns
+                                            | EditGrid::CsvByName
+                                            | EditGrid::CsvMap
+                                            | EditGrid::CsvIgnore
+                                            | EditGrid::CsvTolerance
+                                            | EditGrid::Clipboard
+                                    )
+                            })
+                        {
                             let page = command.clone();
                             menu =
                                 menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
@@ -348,7 +433,9 @@ impl Page {
             }
             _ => {}
         }
-        bar.child(chip("report", "导出报告…", cx).on_click(cx.listener(|p, _, _, cx| p.report(cx))))
+        bar.child(
+            chip("report", "导出报告…", cx).on_click(cx.listener(|p, _, w, cx| p.report(w, cx))),
+        )
     }
 }
 

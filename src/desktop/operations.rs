@@ -2,6 +2,12 @@ use super::*;
 use crate::{fsscan::Filter, sync, vfs};
 use anyhow::{bail, ensure, Result};
 
+#[derive(Default)]
+struct SyncRun {
+    completed: usize,
+    failures: Vec<String>,
+}
+
 impl Spec {
     pub(in crate::gui) fn read_bytes(&self, side: usize) -> Result<Vec<u8>> {
         let path = self.paths()[side];
@@ -27,7 +33,8 @@ impl Spec {
                 "同步目录不能相同或相互包含"
             );
         }
-        let filter = Filter::new(&self.includes, &self.excludes)?;
+        let mut filter = Filter::new(&self.includes, &self.excludes)?;
+        filter.folder = self.folder.clone();
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
         sync::build_plan(
             self.sync_mode.arg(),
@@ -40,15 +47,19 @@ impl Spec {
         .map_err(anyhow::Error::msg)
     }
 
-    fn apply_sync(&self, preview: &[sync::SyncOp], rows: &[usize]) -> Result<String> {
+    fn apply_sync(
+        &self,
+        preview: &[sync::SyncOp],
+        rows: &[usize],
+        mut progress: impl FnMut(usize),
+    ) -> Result<SyncRun> {
         ensure!(
             self.sync_plan()? == preview,
             "同步计划已变化，请重新预览后执行"
         );
         let [left, right] = self.paths();
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
-        let mut completed = 0;
-        let mut errors = Vec::new();
+        let mut run = SyncRun::default();
         for &i in rows {
             let op = &preview[i];
             if matches!(
@@ -58,19 +69,13 @@ impl Spec {
                 continue;
             }
             if let Some(error) = sync::execute_op(op, &*left, &*right) {
-                errors.push(format!("{} · {error}", op.rel()));
+                run.failures.push(format!("{} · {error}", op.describe()));
             } else {
-                completed += 1;
+                run.completed += 1;
             }
+            progress(run.completed + run.failures.len());
         }
-        Ok(format!(
-            "完成 {completed} 项，失败 {} 项{}",
-            errors.len(),
-            errors
-                .first()
-                .map(|e| format!(" · {e}"))
-                .unwrap_or_default()
-        ))
+        Ok(run)
     }
 }
 
@@ -123,26 +128,66 @@ impl Page {
             return;
         }
         let spec = self.spec.clone();
+        let total = rows.len();
+        let (sender, mut progress) = tokio::sync::watch::channel(0);
         self.busy = true;
-        self.status = "正在同步…".into();
-        let job = cx.background_spawn(async move { spec.apply_sync(&preview, &rows) });
+        self.sync_failures.clear();
+        self.status = "正在核对同步预览…".into();
+        let mut job = cx.background_spawn(async move {
+            spec.apply_sync(&preview, &rows, |completed| {
+                sender.send_replace(completed);
+            })
+        });
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
-            let result = job.await;
+            let result = loop {
+                tokio::select! {
+                    result = &mut job => break result,
+                    Ok(()) = progress.changed() => {
+                        let completed = *progress.borrow_and_update();
+                        if page.update(cx, |this, cx| {
+                            this.status = format!("正在同步 · {completed}/{total}");
+                            cx.notify();
+                        }).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
             let _ = page.update_in(cx, |this, w, cx| {
                 this.busy = false;
-                let status = match result {
-                    Ok(s) => s,
-                    Err(e) => format!("同步未完成 · {e}"),
-                };
                 this.reload(w, cx);
-                this.status = status;
+                match result {
+                    Ok(run) => {
+                        this.status =
+                            format!("完成 {} 项，失败 {} 项", run.completed, run.failures.len());
+                        this.sync_failures = run.failures;
+                    }
+                    Err(e) => this.status = format!("同步未完成 · {e}"),
+                }
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    pub(super) fn report(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_sync_failures(&self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt;
+        let failures = self.sync_failures.clone();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            dialog.title(tr("同步失败详情")).child(
+                div()
+                    .id("sync-failure-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(failures.iter().cloned().map(|error| div().child(error))),
+            )
+        });
+    }
+
+    pub(super) fn report(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.loading || self.busy {
             return;
         }
@@ -155,8 +200,30 @@ impl Page {
         let Some(target) = dialog.save_file() else {
             return;
         };
+        let format = ext(&target.to_string_lossy());
+        if let Some(data) = &self.grid.data.directory {
+            let [left, right] = self.spec.paths().map(str::to_owned);
+            let data = data.clone();
+            self.run_disk_job(w, cx, "正在导出报告…", false, move || {
+                let body = match format.as_str() {
+                    "csv" => crate::report::render_csv(&left, &right, &data),
+                    "txt" => crate::report::render_txt(&left, &right, &data),
+                    _ => crate::htmlreport::render_html_opts(
+                        &left,
+                        &right,
+                        &data,
+                        &crate::report::fmt_mtime_pub(std::time::SystemTime::now()),
+                        None,
+                        true,
+                    ),
+                };
+                std::fs::write(&target, body)?;
+                Ok(format!("已导出 {}", target.display()))
+            });
+            return;
+        }
         match self
-            .report_content(&ext(&target.to_string_lossy()))
+            .report_content(&format)
             .and_then(|body| Ok(std::fs::write(&target, body)?))
         {
             Ok(()) => self.status = format!("已导出 {}", target.display()),
@@ -167,18 +234,6 @@ impl Page {
 
     fn report_content(&self, format: &str) -> Result<String> {
         let [left, right] = self.spec.paths();
-        if let Some(data) = &self.grid.data.directory {
-            return Ok(match format {
-                "csv" => crate::report::render_csv(left, right, data),
-                "txt" => crate::report::render_txt(left, right, data),
-                _ => crate::htmlreport::render_html(
-                    left,
-                    right,
-                    data,
-                    &crate::report::fmt_mtime_pub(std::time::SystemTime::now()),
-                ),
-            });
-        }
         let rows = if self.text() {
             let Some(model) = &self.model else {
                 bail!("没有可导出的结果");
@@ -276,8 +331,14 @@ pub(super) enum EditGrid {
     HexOffset,
     HexOrder(crate::hexview::HexValueMode),
     HexAddress,
+    HexAlign,
     CsvKey,
     CsvColumns,
+    CsvByName,
+    CsvMap,
+    CsvIgnore,
+    CsvTolerance,
+    CsvPart(usize, usize),
     Clipboard,
 }
 impl Page {
@@ -300,8 +361,10 @@ impl Page {
             .cursor
             .and_then(|i| self.grid.visible.get(i).copied());
         let side = self.side;
-        if matches!(op, HexOrder(_) | HexAddress | HexOffset | HexReplace)
-            || (matches!(op, CopyRow(_) | Clipboard) && self.spec.kind == Kind::Hex)
+        if matches!(
+            op,
+            HexOrder(_) | HexAddress | HexAlign | HexOffset | HexReplace
+        ) || (matches!(op, CopyRow(_) | Clipboard) && self.spec.kind == Kind::Hex)
         {
             let Some(hex) = self.grid.data.hex.as_mut() else {
                 return Ok(());
@@ -309,6 +372,7 @@ impl Page {
             match op {
                 HexOrder(mode) => self.spec.hex_mode = mode,
                 HexAddress => self.spec.hex_decimal = !self.spec.hex_decimal,
+                HexAlign => self.spec.hex_align = !self.spec.hex_align,
                 HexOffset => {
                     let offset = value.trim();
                     let offset = if self.spec.hex_decimal {
@@ -316,7 +380,13 @@ impl Page {
                     } else {
                         usize::from_str_radix(offset.trim_start_matches("0x"), 16)?
                     };
-                    let Some(i) = self.grid.visible.iter().position(|&i| i == offset / 16) else {
+                    let Some(i) = self.grid.visible.iter().position(|&i| {
+                        if self.spec.hex_align {
+                            hex.range(side, i).contains(&offset)
+                        } else {
+                            i == offset / 16
+                        }
+                    }) else {
                         bail!("该偏移不在当前列表中")
                     };
                     self.grid.select(i, false, false);
@@ -334,12 +404,13 @@ impl Page {
                         _ => (side, formats::parse_hex(value.as_ref())?),
                     };
                     let old = hex.line(target, row).to_vec();
+                    let offset = hex.range(target, row).start;
                     hex.replace_line(target, row, &bytes)?;
                     if old != bytes {
                         record = Some(Change::Bytes(
                             target,
                             vec![ByteChange {
-                                offset: row * 16,
+                                offset,
                                 old,
                                 new_len: bytes.len(),
                             }],
@@ -380,8 +451,8 @@ impl Page {
             };
             if let Some(target) = edit_side {
                 ensure!(
-                    self.spec.member.iter().all(String::is_empty),
-                    "归档或远程条目使用只读视图"
+                    self.spec.member.iter().all(String::is_empty) && !table.read_only(),
+                    "归档、远程或导入的表格使用只读视图"
                 );
                 record = Some(Change::Table(target, table.tables[target].clone()));
             }
@@ -396,20 +467,20 @@ impl Page {
                 CsvKey => {
                     let k = value.trim();
                     if !k.is_empty() {
+                        let keys = table
+                            .keys(Some(k), &self.spec.table_rules)
+                            .ok_or_else(|| anyhow::anyhow!("两侧必须有指定的主键列"))?;
                         ensure!(
-                            table.tables.iter().all(|t| {
-                                k.parse::<usize>().map_or_else(
-                                    |_| t.headers.iter().any(|h| h == k),
-                                    |i| i < t.headers.len(),
-                                )
-                            }),
+                            [0, 1]
+                                .into_iter()
+                                .all(|side| table.column_index(side, &keys[side]).is_some()),
                             "两侧必须有指定的主键列"
                         );
                         ensure!(
-                            table.tables.iter().all(|t| {
+                            table.tables.iter().zip(&keys).all(|(t, key)| {
                                 let mut keys = std::collections::HashSet::new();
                                 t.rows.iter().all(|r| {
-                                    t.key_of(r, k)
+                                    t.key_of(r, key)
                                         .is_some_and(|v| !v.is_empty() && keys.insert(v))
                                 })
                             }),
@@ -419,6 +490,66 @@ impl Page {
                     self.spec.csv_key = (!k.is_empty()).then(|| k.to_owned());
                 }
                 CsvColumns => table.hide_equal_columns = !table.hide_equal_columns,
+                CsvPart(side, index) => {
+                    table.select_part(side, index)?;
+                    self.spec.table_parts[side] = index;
+                    self.anchor_start = None;
+                }
+                CsvByName => self.spec.table_rules.by_name = !self.spec.table_rules.by_name,
+                CsvMap => {
+                    let mut used = [
+                        std::collections::BTreeSet::new(),
+                        std::collections::BTreeSet::new(),
+                    ];
+                    let mut mapping = Vec::new();
+                    for entry in value.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                        let (left, right) = entry
+                            .split_once('=')
+                            .ok_or_else(|| anyhow::anyhow!("列映射格式为 左列名=右列名"))?;
+                        let pair = [left, right].map(str::trim);
+                        for (side, name) in pair.into_iter().enumerate() {
+                            ensure!(
+                                table.tables[side]
+                                    .headers
+                                    .iter()
+                                    .filter(|h| h.as_str() == name)
+                                    .count()
+                                    == 1
+                                    && used[side].insert(name),
+                                "列名不存在或重复：{name}"
+                            );
+                        }
+                        mapping.push(pair.map(str::to_owned));
+                    }
+                    self.spec.table_rules.mapping = mapping;
+                }
+                CsvIgnore => {
+                    let mut ignored = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    ignored.sort();
+                    ignored.dedup();
+                    ensure!(
+                        ignored
+                            .iter()
+                            .all(|name| table.tables.iter().any(|t| t.headers.contains(name))),
+                        "忽略列必须使用现有列名"
+                    );
+                    self.spec.table_rules.ignored = ignored;
+                }
+                CsvTolerance => {
+                    let tolerance = (!value.trim().is_empty())
+                        .then(|| value.trim().parse::<f64>())
+                        .transpose()?;
+                    ensure!(
+                        tolerance.is_none_or(|n| n.is_finite() && n >= 0.),
+                        "容差必须为有限非负数"
+                    );
+                    self.spec.table_rules.tolerance = tolerance;
+                }
                 Clipboard => {
                     let cells = if row == 0 {
                         &table.tables[side].headers
@@ -432,7 +563,28 @@ impl Page {
                 CopyRow(to) => {
                     let source =
                         indices[1 - to].ok_or_else(|| anyhow::anyhow!("源侧没有这一行"))?;
-                    let values = table.tables[1 - to].rows[source].clone();
+                    let values = if self.spec.table_rules.by_name
+                        || !self.spec.table_rules.mapping.is_empty()
+                    {
+                        let mut target = indices[to].map_or_else(
+                            || vec![String::new(); table.tables[to].headers.len()],
+                            |row| table.tables[to].rows[row].clone(),
+                        );
+                        for pair in table.display_columns() {
+                            if let (Some(src), Some(dst)) = (pair[1 - to], pair[to]) {
+                                if dst >= target.len() {
+                                    target.resize(dst + 1, String::new());
+                                }
+                                target[dst] = table.tables[1 - to].rows[source]
+                                    .get(src)
+                                    .cloned()
+                                    .unwrap_or_default();
+                            }
+                        }
+                        target
+                    } else {
+                        table.tables[1 - to].rows[source].clone()
+                    };
                     let dest = &mut table.tables[to].rows;
                     if let Some(i) = indices[to] {
                         dest[i] = values;
@@ -443,9 +595,17 @@ impl Page {
                 }
                 CopyCell(to) => {
                     let col = selected_column()?;
+                    let other = table
+                        .matching_column(side, col)
+                        .ok_or_else(|| anyhow::anyhow!("另一侧没有对应列"))?;
+                    let [src_col, col] = if side == to {
+                        [other, col]
+                    } else {
+                        [col, other]
+                    };
                     let text = table
                         .cells(1 - to, row)
-                        .and_then(|r| r.get(col))
+                        .and_then(|r| r.get(src_col))
                         .cloned()
                         .ok_or_else(|| anyhow::anyhow!("源侧没有该单元格"))?;
                     let t = &mut table.tables[to];
@@ -610,7 +770,7 @@ impl Page {
                 table.anchors.clear();
             }
             (self.grid.data.rows, self.grid.data.summary) =
-                table.rows(self.spec.csv_key.as_deref());
+                table.rows(self.spec.csv_key.as_deref(), &self.spec.table_rules);
             self.grid.data.table_columns = table.visible_columns();
         }
         if let Some(change) = record {
@@ -631,7 +791,15 @@ impl Page {
     }
 
     pub(super) fn save_grid(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
-        if self.spec.member.iter().any(|m| !m.is_empty()) || self.loading {
+        if self.spec.member.iter().any(|m| !m.is_empty())
+            || self.loading
+            || self
+                .grid
+                .data
+                .table
+                .as_ref()
+                .is_some_and(|table| table.read_only())
+        {
             return;
         }
         let path = self.spec.paths()[side];
@@ -1168,6 +1336,7 @@ impl Page {
             }
         };
         [self.spec.left, self.spec.right] = paths;
+        self.spec.folder.pairs.clear();
         self.reload(w, cx)
     }
 
@@ -1203,9 +1372,10 @@ impl Page {
             return;
         }
         let (spec, preview) = (self.spec.clone(), plan.clone());
+        let overrides = self.grid.data.folder_overrides.clone();
         self.run_disk_job(w, cx, "正在合并…", false, move || {
             let filter = Filter::new(&spec.includes, &spec.excludes)?;
-            let plan = crate::merge3::build_merge3_plan(
+            let mut plan = crate::merge3::build_merge3_plan(
                 &*vfs::open(&spec.base)?,
                 &*vfs::open(&spec.left)?,
                 &*vfs::open(&spec.right)?,
@@ -1214,9 +1384,80 @@ impl Page {
             )?
             .0;
             ensure!(plan == preview, "文件夹合并计划已变化，请重新比较");
+            for (index, choice) in overrides {
+                plan[index] = choice;
+            }
             let n = Data::execute(&spec, &plan)?;
             Ok(format!("已保存合并结果 · {n} 项冲突"))
         });
+    }
+
+    pub(super) fn resolve_folder_item(
+        &mut self,
+        choice: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.loading {
+            return;
+        }
+        let data = &mut self.grid.data;
+        let result = (|| -> Result<()> {
+            let i = self
+                .grid
+                .cursor
+                .and_then(|i| self.grid.visible.get(i).copied())
+                .ok_or_else(|| anyhow::anyhow!("请选择待处理的文件"))?;
+            let original = data
+                .plan
+                .as_ref()
+                .and_then(|p| p.get(i))
+                .filter(|item| item.conflicted || item.op == "merge")
+                .ok_or_else(|| anyhow::anyhow!("请选择冲突或需要合并的文件"))?;
+            let row = &mut data.rows[i];
+            if let Some(source) = choice {
+                let mut item = original.clone();
+                item.conflicted = false;
+                if source == "delete" {
+                    item.op = "delete".into();
+                    item.from = None;
+                    row.cells[1] = tr("已选择删除").into();
+                } else {
+                    let side = usize::from(source == "right");
+                    ensure!(
+                        row.file.as_ref().and_then(|f| f.side_path(side)).is_some(),
+                        "选择的一侧没有这个文件"
+                    );
+                    item.op = "copy".into();
+                    item.from = Some(source.into());
+                    row.cells[1] = tr(if side == 0 {
+                        "已采用左侧"
+                    } else {
+                        "已采用右侧"
+                    })
+                    .into();
+                }
+                row.tag = Tag::Replace;
+                data.folder_overrides.insert(i, item);
+            } else {
+                data.folder_overrides.remove(&i);
+                row.cells[1] = format!(
+                    "{}    {}",
+                    original.op,
+                    original.from.as_deref().unwrap_or("")
+                );
+                row.tag = if original.conflicted {
+                    Tag::Delete
+                } else {
+                    Tag::Replace
+                };
+            }
+            Ok(())
+        })();
+        self.status = result.map_or_else(
+            |e| e.to_string(),
+            |_| format!("已手动处理 {} 项", data.folder_overrides.len()),
+        );
+        cx.notify();
     }
     pub(super) fn directory_mutation(
         &mut self,
@@ -1233,9 +1474,10 @@ impl Page {
             .iter()
             .filter_map(|&i| self.grid.data.rows[self.grid.visible[i]].file.as_ref());
         if cmd == 0 {
-            for file in entries {
-                let escaped = file
-                    .rel
+            for path in entries
+                .flat_map(|file| [file.side_path(0), file.side_path(1)].into_iter().flatten())
+            {
+                let escaped = path
                     .replace('[', "[[]")
                     .replace('*', "[*]")
                     .replace('?', "[?]");
@@ -1249,15 +1491,7 @@ impl Page {
         let side = cmd - 1;
         let path = self.spec.paths()[side].to_owned();
         let rels = entries
-            .filter_map(|f| {
-                if side == 0 {
-                    f.left.as_ref().map(|_| f.rel.clone())
-                } else {
-                    f.moved_to
-                        .clone()
-                        .or_else(|| f.right.as_ref().map(|_| f.rel.clone()))
-                }
-            })
+            .filter_map(|f| f.side_path(side).map(str::to_owned))
             .collect::<Vec<_>>();
         if rels.is_empty() || !confirm(&format!("从 {path} 删除选中的 {} 个文件？", rels.len()))
         {
@@ -1328,15 +1562,63 @@ mod tests {
         };
         let old = spec.sync_plan().unwrap();
         std::fs::write(a.join("second"), b"x").unwrap();
-        assert!(spec.apply_sync(&old, &[0]).is_err());
+        assert!(spec.apply_sync(&old, &[0], |_| {}).is_err());
         assert!(!b.join("first").exists());
         let plan = spec.sync_plan().unwrap();
         let target = plan
             .iter()
             .position(|p| matches!(p,SyncOp::Copy{rel,..} if rel=="second"))
             .unwrap();
-        spec.apply_sync(&plan, &[target]).unwrap();
+        let run = spec.apply_sync(&plan, &[target], |_| {}).unwrap();
+        assert_eq!(run.completed, 1);
         assert_eq!(std::fs::read(b.join("second")).unwrap(), b"x");
         assert!(!b.join("first").exists());
+    }
+
+    #[test]
+    fn sync_uses_mapped_names_and_filters_complete_pairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|n| tmp.path().join(n));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(a.join("mapped.txt"), b"updated data").unwrap();
+        std::fs::write(b.join("mapped.md"), b"old").unwrap();
+        std::fs::write(b.join("private"), b"x").unwrap();
+        let mut spec = Spec {
+            left: a.display().to_string(),
+            right: b.display().to_string(),
+            sync_mode: super::SyncMode::Mirror,
+            folder: crate::fsscan::FolderRules {
+                extensions: vec![["txt".into(), "md".into()]],
+                min_size: Some(5),
+                modified_days: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = spec.sync_plan().unwrap();
+        assert_eq!(
+            plan,
+            [SyncOp::Copy {
+                rel: "mapped.md".into(),
+                src_rel: Some("mapped.txt".into()),
+                from_src: true
+            }]
+        );
+        let mut progress = Vec::new();
+        let result = spec.apply_sync(&plan, &[0], |n| progress.push(n)).unwrap();
+        assert_eq!(result.completed, 1);
+        assert_eq!(progress, [1]);
+        assert_eq!(std::fs::read(b.join("mapped.md")).unwrap(), b"updated data");
+        assert_eq!(std::fs::read(b.join("private")).unwrap(), b"x");
+        assert!(!b.join("mapped.txt").exists());
+        std::fs::write(a.join("mapped.md"), b"would collide").unwrap();
+        spec.folder.pairs = vec![["mapped.txt".into(), "mapped.md".into()]];
+        assert_eq!(
+            spec.sync_plan().unwrap(),
+            [SyncOp::Conflict {
+                rel: "mapped.md".into()
+            }]
+        );
     }
 }

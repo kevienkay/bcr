@@ -36,6 +36,8 @@ pub struct Settings {
     ignore_trailing: bool,
     ignore_case: bool,
     ignore_crlf: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    shortcuts: BTreeMap<String, String>,
     #[serde(flatten)]
     other: BTreeMap<String, toml::Value>,
 }
@@ -92,11 +94,11 @@ impl Settings {
         Some(Kind::Hex),
     ];
 
-    pub(super) fn initial_tabs(&self, args: &GuiArgs) -> anyhow::Result<Vec<Spec>> {
-        let mut specs = initial(args)?;
-        if args.workspace.is_some() {
-            return Ok(specs);
+    pub(super) fn initial_workspace(&self, args: &GuiArgs) -> anyhow::Result<Workspace> {
+        if let Some(path) = &args.workspace {
+            return load_workspace(path);
         }
+        let mut specs = command_line_specs(args);
         if specs.is_empty() {
             if let Some(path) = self.startup_workspace.as_deref() {
                 return load_workspace(path);
@@ -114,11 +116,51 @@ impl Settings {
         for spec in &mut specs {
             self.apply_defaults(spec);
         }
-        Ok(specs)
+        Ok(Workspace {
+            main: specs.into(),
+            ..Default::default()
+        })
     }
 
     pub(super) fn has_startup_workspace(&self) -> bool {
         self.startup_workspace.is_some()
+    }
+
+    pub(super) fn bind_shortcuts(cx: &mut App) {
+        let shortcuts = cx.global::<Settings>().shortcuts.clone();
+        for (name, chord) in shortcuts {
+            if let Err(e) = Self::bind_shortcut(&name, chord.trim(), cx) {
+                eprintln!("bcr: {name} · {e}");
+            }
+        }
+    }
+
+    fn bind_shortcut(name: &str, chord: &str, cx: &mut App) -> anyhow::Result<()> {
+        let action: Box<dyn Action> = match name {
+            "next_difference" => Box::new(NextDiff),
+            "previous_difference" => Box::new(PreviousDiff),
+            "export_report" => Box::new(ExportReport),
+            "open_workspace" => Box::new(OpenWorkspace),
+            "save_workspace" => Box::new(SaveWorkspace),
+            _ => anyhow::bail!("未知的快捷键命令"),
+        };
+        anyhow::ensure!(chord.split_whitespace().count() == 1, "请输入一个组合键");
+        let key = Keystroke::parse_with_os(chord, cx.platform_info().os)?;
+        let function_key = key
+            .key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n));
+        anyhow::ensure!(
+            function_key || key.modifiers.platform || key.modifiers.control,
+            "请使用功能键或包含 Ctrl / Command 的组合键"
+        );
+        anyhow::ensure!(
+            cx.all_bindings_for_input(&[key]).is_empty(),
+            "组合键已使用 · {chord}"
+        );
+        cx.bind_keys([KeyBinding::load(chord, action, None, false, None, cx)?]);
+        Ok(())
     }
 
     pub fn dimensions(&self) -> Size<Pixels> {

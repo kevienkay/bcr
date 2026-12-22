@@ -1,4 +1,5 @@
 //! Line alignment, byte ranges and edits are independent of the GPUI display map.
+use super::importance::{self, Importance};
 use crate::{
     diff::normalize_line,
     encoding::{self, TextFile},
@@ -26,11 +27,14 @@ pub struct Model {
     pub changes: Vec<Block>,
     pub counts: [usize; 3],
     pub highlights: [Vec<Range<usize>>; 2],
+    pub unimportant: [Vec<bool>; 2],
+    pub unimportant_highlights: [Vec<Range<usize>>; 2],
+    pub hide_unimportant: bool,
 }
 
 #[cfg(test)]
 pub fn compare(text: [String; 2], opts: &ViewOptions) -> Result<Model> {
-    compare_aligned(text, opts, &[], &[])
+    compare_aligned(text, opts, &[], &[], &Importance::default(), [""; 2])
 }
 
 pub fn compare_aligned(
@@ -38,6 +42,8 @@ pub fn compare_aligned(
     opts: &ViewOptions,
     anchors: &[[usize; 2]],
     replacements: &[[String; 2]],
+    importance: &Importance,
+    paths: [&str; 2],
 ) -> Result<Model> {
     let patterns = opts
         .ignore_lines
@@ -47,12 +53,32 @@ pub fn compare_aligned(
     let lines = text
         .each_ref()
         .map(|s| s.split_inclusive('\n').collect::<Vec<_>>());
+    let pattern = (!importance.pattern.is_empty())
+        .then(|| regex::Regex::new(&importance.pattern))
+        .transpose()?;
+    let projected = (importance.comments || pattern.is_some()).then(|| {
+        [0, 1].map(|side| {
+            importance::project(
+                &lines[side],
+                paths[side],
+                importance.comments,
+                pattern.as_ref(),
+            )
+        })
+    });
+    let comparison_line = |side: usize, row: usize| {
+        let text = lines[side][row];
+        projected.as_ref().map_or_else(
+            || text.strip_suffix('\n').unwrap_or(text),
+            |p| p[side][row].comparison.as_ref(),
+        )
+    };
     let keys = [0, 1].map(|side| {
         lines[side]
             .iter()
-            .map(|v| {
-                let line = v.strip_suffix('\n').unwrap_or(v);
-                let mut comparison = std::borrow::Cow::Borrowed(line);
+            .enumerate()
+            .map(|(row, v)| {
+                let mut comparison = std::borrow::Cow::Borrowed(comparison_line(side, row));
                 if side == 0 {
                     for [from, to] in replacements {
                         if !from.is_empty() && comparison.contains(from.as_str()) {
@@ -83,6 +109,8 @@ pub fn compare_aligned(
         bytes
     });
     let mut tags = lines.each_ref().map(|ls| vec![Tag::Equal; ls.len()]);
+    let mut unimportant = lines.each_ref().map(|ls| vec![false; ls.len()]);
+    let mut unimportant_highlights: [Vec<Range<usize>>; 2] = Default::default();
     let mut highlights: [Vec<Range<usize>>; 2] = Default::default();
     let mut counts = [0; 3];
     let mut pairs = vec![];
@@ -139,40 +167,71 @@ pub fn compare_aligned(
                 .each_ref()
                 .map(|r| (i < r.len()).then_some(r.start + i));
             pairs.push(Pair { left, right });
-            if tag != Tag::Equal {
-                match (left, right) {
-                    (Some(l), None) => {
-                        counts[0] += 1;
-                        tags[0][l] = Tag::Delete
+            if let (Some(projection), Some(l), Some(r)) = (&projected, left, right) {
+                let [left_ranges, right_ranges] = [
+                    projection[0][l].ignored_ranges(),
+                    projection[1][r].ignored_ranges(),
+                ];
+                let left_ignored = left_ranges.iter().map(|range| &lines[0][l][range.clone()]);
+                let right_ignored = right_ranges.iter().map(|range| &lines[1][r][range.clone()]);
+                if left_ignored.ne(right_ignored) {
+                    for (side, line, ranges) in [(0, l, left_ranges), (1, r, right_ranges)] {
+                        unimportant[side][line] = true;
+                        let start = offsets[side][line];
+                        unimportant_highlights[side].extend(
+                            ranges
+                                .iter()
+                                .map(|range| start + range.start..start + range.end),
+                        );
                     }
-                    (None, Some(r)) => {
-                        counts[1] += 1;
-                        tags[1][r] = Tag::Insert
-                    }
-                    _ => counts[2] += 1,
                 }
+            }
+            if tag == Tag::Equal {
+                continue;
+            }
+            match (left, right) {
+                (Some(l), None) => {
+                    counts[0] += 1;
+                    tags[0][l] = Tag::Delete
+                }
+                (None, Some(r)) => {
+                    counts[1] += 1;
+                    tags[1][r] = Tag::Insert
+                }
+                _ => counts[2] += 1,
             }
             if tag != Tag::Replace {
                 continue;
             }
             if let (Some(l), Some(r)) = (left, right) {
-                let a = lines[0][l].trim_end_matches(['\r', '\n']);
-                let b = lines[1][r].trim_end_matches(['\r', '\n']);
+                let a = comparison_line(0, l).trim_end_matches('\r');
+                let b = comparison_line(1, r).trim_end_matches('\r');
                 // Bound character diff work for minified and generated files.
                 if a.len() + b.len() > 4096 {
                     continue;
                 }
                 let (x, y) = crate::render::intra_line(a, b);
                 for (side, line, segments) in [(0, l, x), (1, r, y)] {
-                    let mut pos = offsets[side][line];
+                    let mut pos = 0;
+                    let start = offsets[side][line];
                     for (segment, changed) in segments {
                         let end = pos + segment.len();
                         if changed {
-                            let spans = &mut highlights[side];
-                            if let Some(last) = spans.last_mut().filter(|v| v.end == pos) {
-                                last.end = end
+                            let mut add = |range: Range<usize>| {
+                                let range = start + range.start..start + range.end;
+                                let spans = &mut highlights[side];
+                                if let Some(last) =
+                                    spans.last_mut().filter(|v| v.end == range.start)
+                                {
+                                    last.end = range.end;
+                                } else {
+                                    spans.push(range);
+                                }
+                            };
+                            if let Some(projected) = &projected {
+                                projected[side][line].source_ranges(pos..end).for_each(add);
                             } else {
-                                spans.push(pos..end)
+                                add(pos..end);
                             }
                         }
                         pos = end;
@@ -188,6 +247,9 @@ pub fn compare_aligned(
         tags,
         changes,
         highlights,
+        unimportant,
+        unimportant_highlights,
+        hide_unimportant: importance.hide,
     })
 }
 

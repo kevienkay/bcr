@@ -35,6 +35,7 @@ pub struct Data {
     pub rows: Vec<Row>,
     pub merge: Option<MergeView>,
     pub plan: Option<Vec<merge3::Merge3PlanItem>>,
+    pub folder_overrides: std::collections::BTreeMap<usize, merge3::Merge3PlanItem>,
     pub images: Vec<Arc<Image>>,
     pub summary: String,
     pub table: Option<TableFiles>,
@@ -59,12 +60,13 @@ impl Data {
     pub fn load(s: &Spec) -> Result<Self> {
         let mut d = Self::default();
         let [l, r] = s.paths();
-        let filter = Filter::new(&s.includes, &s.excludes)?;
+        let mut filter = Filter::new(&s.includes, &s.excludes)?;
+        filter.folder = s.folder.clone();
         match s.kind {
             Kind::Dir => {
                 let content = s.compare_content.unwrap_or(true);
                 let moves = s.detect_moves.unwrap_or(false);
-                let result = if s.uncached {
+                let result = if s.uncached || s.folder.active() {
                     compare::compare_vfs_with_cache(
                         &*vfs::open(l)?,
                         &*vfs::open(r)?,
@@ -111,13 +113,8 @@ impl Data {
                         prefix.push('/');
                         groups.insert(prefix.clone());
                     }
-                    let cells = [&file.left, &file.right].map(|m| {
-                        if m.is_some() {
-                            file.rel.clone()
-                        } else {
-                            String::new()
-                        }
-                    });
+                    let cells =
+                        [0, 1].map(|side| file.side_path(side).unwrap_or_default().to_owned());
                     d.rows.push(Row {
                         cells: cells.into(),
                         file: Some(file),
@@ -234,6 +231,7 @@ impl Data {
                             left,
                             right,
                             moved_to: None,
+                            paired_right: None,
                             attrs_differ: false,
                         });
                     }
@@ -315,13 +313,40 @@ impl Data {
                 );
             }
             Kind::Media => {
-                d.audio = [l, r].map(|p| {
-                    crate::mediacmp::read_wav_pcm(p).map_or_else(Vec::new, |pcm| {
+                let info = [l, r].map(crate::mediacmp::read_media_info);
+                d.audio = [0, 1].map(|side| {
+                    if info[side].format.as_deref() != Some("WAV") {
+                        return vec![];
+                    }
+                    crate::mediacmp::read_wav_pcm([l, r][side]).map_or_else(Vec::new, |pcm| {
                         crate::mediacmp::downsample_envelope(&pcm.samples, 512)
                     })
                 });
-                let [a, b] = [l, r].map(|p| crate::mediacmp::read_media_info(p).fields());
-                for (name, x) in a {
+                let tags = [l, r].map(|path| {
+                    if matches!(
+                        ext(path).as_str(),
+                        "mp3" | "flac" | "ogg" | "oga" | "aac" | "m4a"
+                    ) {
+                        crate::encoding::check_size(path)?;
+                        crate::mp3tag::parse_audio(path)
+                    } else {
+                        Ok(crate::mp3tag::Mp3Tags::default())
+                    }
+                });
+                let [left_tags, right_tags] = tags;
+                let fields = |info: &crate::mediacmp::MediaInfo, tags: crate::mp3tag::Mp3Tags| {
+                    let mut fields = info.fields();
+                    fields.extend(
+                        tags.fields()
+                            .into_iter()
+                            .filter_map(|(k, v)| v.map(|value| (k, Some(value.to_owned())))),
+                    );
+                    fields
+                };
+                let a = fields(&info[0], left_tags?);
+                let b = fields(&info[1], right_tags?);
+                for name in a.keys().chain(b.keys()).copied().collect::<BTreeSet<_>>() {
+                    let x = a.get(name).cloned().flatten();
                     let y = b.get(name).cloned().flatten();
                     let tag = if x == y { Tag::Equal } else { Tag::Replace };
                     d.rows.push(Row::new(
@@ -335,12 +360,12 @@ impl Data {
             }
             Kind::Csv => {
                 let mut table = TableFiles::load(s)?;
-                (d.rows, d.summary) = table.rows(s.csv_key.as_deref());
+                (d.rows, d.summary) = table.rows(s.csv_key.as_deref(), &s.table_rules);
                 d.table_columns = table.visible_columns();
                 d.table = Some(table);
             }
             Kind::Hex => {
-                let hex = HexFiles::load(s)?;
+                let mut hex = HexFiles::load(s)?;
                 (d.rows, d.summary) = hex.rows(s);
                 d.hex = Some(hex);
             }
@@ -736,54 +761,62 @@ impl Grid {
     }
     pub fn copy(&self, s: &Spec, to: usize) -> Result<usize> {
         let paths = s.paths();
+        let selected = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.data.rows[self.visible[i]].file.as_ref())
+            .filter_map(|file| {
+                let source = file.side_path(1 - to)?;
+                let paired = file.paired_right.as_ref().and_then(|_| file.side_path(to));
+                Some((
+                    source,
+                    paired.unwrap_or(source),
+                    file.side_path(to).is_some(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        ensure!(!selected.is_empty(), "请选中源侧存在的文件");
         if paths.iter().any(|p| vfs::is_remote(p)) {
             let (from, dest) = (vfs::open(paths[1 - to])?, vfs::open(paths[to])?);
             ensure!(from.describe() != dest.describe(), "两侧目录相同");
-            let files = self
-                .selected
-                .iter()
-                .filter_map(|&i| self.data.rows[self.visible[i]].file.as_ref())
-                .filter_map(|f| {
-                    if to == 1 {
-                        f.left.as_ref().map(|_| f.rel.as_str())
-                    } else if let Some(moved) = &f.moved_to {
-                        Some(moved.as_str())
-                    } else {
-                        f.right.as_ref().map(|_| f.rel.as_str())
-                    }
-                })
-                .collect::<Vec<_>>();
-            ensure!(!files.is_empty(), "请选中源侧存在的文件");
+            for &(_, target, matched) in &selected {
+                ensure!(
+                    !s.folder.active() || matched || !dest.exists(target)?,
+                    "目标路径已被其他文件配对占用：{target}"
+                );
+            }
             if !confirm(&format!(
-                "复制 {} 个文件到 {}？同名文件将被覆盖。",
-                files.len(),
+                "复制 {} 个文件到 {}？目标文件将被覆盖。",
+                selected.len(),
                 paths[to]
             )) {
                 return Ok(0);
             }
-            for rel in &files {
-                from.copy_to(rel, &*dest)?;
+            for &(source, target, _) in &selected {
+                if source == target {
+                    from.copy_to(source, &*dest)?;
+                } else {
+                    dest.write(target, &from.read(source)?)?;
+                }
             }
-            return Ok(files.len());
+            return Ok(selected.len());
         }
         let from = Path::new(paths[1 - to]).canonicalize()?;
         let dest = Path::new(paths[to]).canonicalize()?;
         ensure!(from != dest, "两侧目录相同");
         let mut files = vec![];
-        for &i in &self.selected {
-            let Some(f) = &self.data.rows[self.visible[i]].file else {
-                continue;
-            };
-            let src = from.join(&f.rel);
-            let dst = dest.join(&f.rel);
-            if [&f.left, &f.right][1 - to].is_none() {
-                continue;
-            }
+        for (source, target, matched) in selected {
+            let src = from.join(source);
+            let dst = dest.join(target);
             ensure!(
-                Path::new(&f.rel)
+                [source, target].into_iter().all(|rel| Path::new(rel)
                     .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))),
                 "路径无效"
+            );
+            ensure!(
+                !s.folder.active() || matched || !dst.exists(),
+                "目标路径已被其他文件配对占用：{target}"
             );
             ensure!(
                 src.is_file() && !src.is_symlink() && src.canonicalize()?.starts_with(&from),
@@ -808,9 +841,8 @@ impl Grid {
             }
             files.push((src, dst))
         }
-        ensure!(!files.is_empty(), "请选中源侧存在的文件");
         if !confirm(&format!(
-            "复制 {} 个文件到 {}？同名文件将被覆盖。",
+            "复制 {} 个文件到 {}？目标文件将被覆盖。",
             files.len(),
             dest.display()
         )) {

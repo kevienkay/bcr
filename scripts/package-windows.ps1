@@ -144,6 +144,18 @@ $WxsTemplate = @'
       <Component Id="C1" Guid="{9D3E7B54-6C2F-4A1D-8E5B-3F7C9A0B2D41}" Directory="INSTALLDIR">
         <File Id="F1" Source="bcr.exe" KeyPath="yes" />
       </Component>
+      <Component Id="ExplorerMenu" Guid="{C606D804-C0D3-4259-AC19-12B4438203DA}" Directory="INSTALLDIR" Win64="yes">
+        <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\bcr.Compare">
+          <RegistryValue Type="string" Value="Open in bcr" KeyPath="yes" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --open &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\bcr.Compare">
+          <RegistryValue Type="string" Value="Open in bcr" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --open &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Product>

@@ -136,10 +136,7 @@ impl FtpConn {
 /// 注：tls 由调用方（vfs::open 按前缀）决定，此函数只解析主机信息。
 fn parse_url(rest: &str) -> io::Result<(String, String, String, u16, String)> {
     let rest = rest.trim_end_matches('/');
-    let (auth, host_port_path) = match rest.rsplit_once('@') {
-        Some((a, rest)) => (Some(a), rest),
-        None => (None, rest),
-    };
+    let (auth, host_port_path) = super::split_auth(rest);
     let (host_part, path) = match host_port_path.find('/') {
         Some(i) => (&host_port_path[..i], &host_port_path[i..]),
         None => (host_port_path, "/"),
@@ -313,6 +310,19 @@ impl FtpVfs {
 impl Vfs for FtpVfs {
     fn describe(&self) -> String {
         self.desc.clone()
+    }
+
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        let mut ftp = self.session()?;
+        let lines = ftp.list(Some(&self.root));
+        let _ = ftp.quit();
+        Ok(lines
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .iter()
+            .filter_map(|line| Self::parse_line(line))
+            .filter(|f| f.is_directory())
+            .map(|f| f.name().to_string())
+            .collect())
     }
 
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {

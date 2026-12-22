@@ -223,21 +223,29 @@ pub(crate) struct AlignedRow {
 
 /// 结构化对比：按 key（或行号）对齐两表，返回逐行状态 + 变化列
 pub(crate) fn align_tables(a: &Table, b: &Table, key: Option<&str>) -> (Vec<AlignedRow>, RowStats) {
+    align_tables_keys(a, b, key.map(|key| [key; 2]))
+}
+
+pub(crate) fn align_tables_keys(
+    a: &Table,
+    b: &Table,
+    keys: Option<[&str; 2]>,
+) -> (Vec<AlignedRow>, RowStats) {
     let mut out: Vec<AlignedRow> = Vec::new();
     let mut stats = RowStats::default();
 
-    match key {
-        Some(k) => {
+    match keys {
+        Some([left_key, right_key]) => {
             // 按主键对齐：右侧建立 key -> 行索引
             let mut b_idx: BTreeMap<String, usize> = BTreeMap::new();
             for (i, row) in b.rows.iter().enumerate() {
-                if let Some(_kv) = b.key_of(row, k) {
+                if let Some(_kv) = b.key_of(row, right_key) {
                     b_idx.insert(_kv, i);
                 }
             }
             let mut used_b: std::collections::BTreeSet<usize> = Default::default();
             for (i, row) in a.rows.iter().enumerate() {
-                let Some(kv) = a.key_of(row, k) else {
+                let Some(kv) = a.key_of(row, left_key) else {
                     continue;
                 };
                 if let Some(&j) = b_idx.get(&kv) {
@@ -273,7 +281,7 @@ pub(crate) fn align_tables(a: &Table, b: &Table, key: Option<&str>) -> (Vec<Alig
                 if used_b.contains(&j) {
                     continue;
                 }
-                if let Some(_kv) = b.key_of(row, k) {
+                if let Some(_kv) = b.key_of(row, right_key) {
                     stats.right_only += 1;
                     out.push(AlignedRow {
                         a_no: None,
@@ -335,7 +343,7 @@ pub(crate) fn align_tables(a: &Table, b: &Table, key: Option<&str>) -> (Vec<Alig
 pub(crate) fn align_at_rows(
     a: &Table,
     b: &Table,
-    key: Option<&str>,
+    keys: Option<[&str; 2]>,
     anchors: &[[usize; 2]],
 ) -> (Vec<AlignedRow>, RowStats) {
     let mut rows = Vec::new();
@@ -363,7 +371,7 @@ pub(crate) fn align_at_rows(
                 rows: t.rows[start[side]..end[side]].to_vec(),
             })
             .collect::<Vec<_>>();
-        let (chunk, count) = align_tables(&sub[0], &sub[1], key);
+        let (chunk, count) = align_tables_keys(&sub[0], &sub[1], keys);
         rows.extend(chunk.into_iter().map(|mut row| {
             row.a_no = row.a_no.map(|i| i + start[0]);
             row.b_no = row.b_no.map(|i| i + start[1]);

@@ -186,8 +186,23 @@ pub struct FileEntry {
     pub right: Option<FileMeta>,
     /// 移动/重命名的目标相对路径（仅 status == Moved 时有值）
     pub moved_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_right: Option<String>,
     /// 内容一致但属性不同（权限/符号链接，仅 --compare-attrs 时可能为 true）
     pub attrs_differ: bool,
+}
+
+impl FileEntry {
+    pub fn side_path(&self, side: usize) -> Option<&str> {
+        if side == 0 {
+            self.left.as_ref().map(|_| self.rel.as_str())
+        } else {
+            self.paired_right
+                .as_deref()
+                .or(self.moved_to.as_deref())
+                .or_else(|| self.right.as_ref().map(|_| self.rel.as_str()))
+        }
+    }
 }
 
 /// 比较统计
@@ -342,24 +357,27 @@ pub(crate) fn compare_vfs_with_cache(
 ) -> io::Result<CompareResult> {
     let left_map = left.scan(filter)?;
     let right_map = right.scan(filter)?;
+    filter.folder.validate()?;
 
     // 快照缓存：仅本地目录启用（远程/压缩包每次全量扫描）
-    let cache_key =
-        if !crate::vfs::is_remote(&left.describe()) && !crate::vfs::is_remote(&right.describe()) {
-            let opts = format!(
-                "cc={} moves={} attrs={} cv={} is={}",
-                compare_content, enable_moves, compare_attrs, compare_version, ignore_structure
-            );
-            Some(crate::cache::key_for(
-                &left.describe(),
-                &right.describe(),
-                &filter.includes,
-                &filter.excludes,
-                &opts,
-            ))
-        } else {
-            None
-        };
+    let cache_key = if !filter.folder.active()
+        && !crate::vfs::is_remote(&left.describe())
+        && !crate::vfs::is_remote(&right.describe())
+    {
+        let opts = format!(
+            "cc={} moves={} attrs={} cv={} is={}",
+            compare_content, enable_moves, compare_attrs, compare_version, ignore_structure
+        );
+        Some(crate::cache::key_for(
+            &left.describe(),
+            &right.describe(),
+            &filter.includes,
+            &filter.excludes,
+            &opts,
+        ))
+    } else {
+        None
+    };
     let left_snap = cache_key
         .as_ref()
         .map(|_| crate::cache::snapshot_of(&left_map));
@@ -385,7 +403,9 @@ pub(crate) fn compare_vfs_with_cache(
     keys.sort();
 
     // A7 忽略文件夹结构：按文件名（basename）对齐配对
-    let alignment: Vec<(Option<String>, Option<String>)> = if ignore_structure {
+    let alignment: Vec<(Option<String>, Option<String>)> = if filter.folder.active() {
+        filter.folder.align(&left_map, &right_map)
+    } else if ignore_structure {
         align_by_basename(&left_map, &right_map)
     } else {
         keys.iter()
@@ -404,7 +424,7 @@ pub(crate) fn compare_vfs_with_cache(
             (Some(l_rel), Some(r_rel)) => {
                 let l = &left_map[&l_rel];
                 let r = &right_map[&r_rel];
-                let content_same = if ignore_structure {
+                let content_same = if l_rel != r_rel || ignore_structure {
                     // A7 忽略结构：两侧路径不同，内容/版本比较必须按各自 rel 读取
                     if l.size != r.size {
                         false
@@ -446,6 +466,8 @@ pub(crate) fn compare_vfs_with_cache(
                 // 属性比较：内容一致但权限/符号链接不同 → 计为 Differ（--compare-attrs）
                 let attrs_differ = compare_attrs && attrs_diff(l, r);
                 let same = content_same && !attrs_differ;
+                let paired_right =
+                    (filter.folder.active() && l_rel != r_rel).then(|| r_rel.clone());
                 let rel = if ignore_structure {
                     // 忽略结构时条目用左侧真实路径；同名但路径不同时右侧并入
                     if l_rel == r_rel {
@@ -464,6 +486,7 @@ pub(crate) fn compare_vfs_with_cache(
                         left: Some(l.clone()),
                         right: Some(r.clone()),
                         moved_to: None,
+                        paired_right,
                         attrs_differ: false,
                     });
                 } else {
@@ -474,6 +497,7 @@ pub(crate) fn compare_vfs_with_cache(
                         left: Some(l.clone()),
                         right: Some(r.clone()),
                         moved_to: None,
+                        paired_right,
                         attrs_differ,
                     });
                 }
@@ -487,6 +511,7 @@ pub(crate) fn compare_vfs_with_cache(
                     left: Some(l.clone()),
                     right: None,
                     moved_to: None,
+                    paired_right: None,
                     attrs_differ: false,
                 });
             }
@@ -499,6 +524,7 @@ pub(crate) fn compare_vfs_with_cache(
                     left: None,
                     right: Some(r.clone()),
                     moved_to: None,
+                    paired_right: None,
                     attrs_differ: false,
                 });
             }

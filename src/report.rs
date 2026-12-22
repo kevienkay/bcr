@@ -178,7 +178,10 @@ fn format_entry_line(e: &crate::compare::FileEntry, fields: &[ReportField]) -> S
     if fields.contains(&ReportField::Path) {
         let desc = match e.status {
             FileStatus::Moved => format!("{} → {}", e.rel, e.moved_to.as_deref().unwrap_or("")),
-            _ => e.rel.clone(),
+            _ => e
+                .paired_right
+                .as_ref()
+                .map_or_else(|| e.rel.clone(), |right| format!("{} ⇄ {right}", e.rel)),
         };
         line.push_str(&desc);
     }
@@ -256,7 +259,10 @@ pub fn render_csv_opts(
         for f in fields {
             match f {
                 ReportField::Status => cols.push(e.status.letter().to_string()),
-                ReportField::Path => cols.push(csv_escape(&e.rel)),
+                ReportField::Path => cols.push(match &e.paired_right {
+                    Some(right) => csv_escape(&format!("{} ⇄ {right}", e.rel)),
+                    None => csv_escape(&e.rel),
+                }),
                 ReportField::Size => {
                     cols.push(
                         e.left
@@ -380,6 +386,7 @@ mod tests {
                     left: meta(10),
                     right: meta(12),
                     moved_to: None,
+                    paired_right: None,
                     attrs_differ: false,
                 },
                 FileEntry {
@@ -388,6 +395,7 @@ mod tests {
                     left: meta(5),
                     right: meta(5),
                     moved_to: Some("new.rs".into()),
+                    paired_right: None,
                     attrs_differ: false,
                 },
                 FileEntry {
@@ -396,6 +404,7 @@ mod tests {
                     left: meta(3),
                     right: None,
                     moved_to: None,
+                    paired_right: None,
                     attrs_differ: false,
                 },
             ],

@@ -170,10 +170,7 @@ fn wildcard_match(pattern: &str, s: &str) -> bool {
 /// 解析 sftp:// URL：返回 (user, pass, host, port, remote_path)
 fn parse_url(rest: &str) -> io::Result<(String, Option<String>, String, u16, String)> {
     let rest = rest.trim_end_matches('/');
-    let (auth, host_port_path) = match rest.rsplit_once('@') {
-        Some((a, rest)) => (Some(a), rest),
-        None => (None, rest),
-    };
+    let (auth, host_port_path) = super::split_auth(rest);
     let (host_part, path) = match host_port_path.find('/') {
         Some(i) => (&host_port_path[..i], &host_port_path[i..]),
         None => (host_port_path, "/"),
@@ -354,6 +351,16 @@ impl SftpVfs {
 impl Vfs for SftpVfs {
     fn describe(&self) -> String {
         self.desc.clone()
+    }
+
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .rt
+            .block_on(self.session.read_dir(&self.root))
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .filter(|entry| entry.metadata().file_type().is_dir())
+            .map(|entry| entry.file_name())
+            .collect())
     }
 
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {

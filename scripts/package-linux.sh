@@ -50,7 +50,8 @@ cat > "$DEB_ROOT/usr/share/applications/bcr.desktop" <<'EOF'
 Type=Application
 Name=bcr
 Comment=Beyond Compare style file comparison tool
-Exec=bcr gui
+Exec=bcr gui --open %F
+MimeType=text/plain;inode/directory;application/zip;text/csv;application/pdf;image/png;image/jpeg;
 Icon=bcr
 Terminal=false
 Categories=Utility;Development;
@@ -85,7 +86,8 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Type=Application
 Name=bcr
 Comment=Beyond Compare style file comparison tool
-Exec=bcr gui
+Exec=bcr gui --open %F
+MimeType=text/plain;inode/directory;application/zip;text/csv;application/pdf;image/png;image/jpeg;
 Icon=bcr
 Terminal=false
 Categories=Utility;Development;
@@ -146,7 +148,8 @@ if [ -n "${APPIMAGETOOL:-}" ] && [ -x "$APPIMAGETOOL" ]; then
 Type=Application
 Name=bcr
 Comment=Beyond Compare style file comparison tool
-Exec=bcr
+Exec=bcr gui --open %F
+MimeType=text/plain;inode/directory;application/zip;text/csv;application/pdf;image/png;image/jpeg;
 Icon=bcr
 Terminal=false
 Categories=Utility;Development;

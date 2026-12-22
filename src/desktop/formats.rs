@@ -8,7 +8,11 @@ use crate::{
     hexview, imgcmp,
 };
 use anyhow::{ensure, Context as _, Result};
-use std::sync::Arc;
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub struct TableFiles {
     pub sources: [Source; 2],
@@ -17,16 +21,45 @@ pub struct TableFiles {
     pub delimiters: [char; 2],
     pub hide_equal_columns: bool,
     pub anchors: Vec<[usize; 2]>,
+    columns: Vec<[Option<usize>; 2]>,
+    header_changes: std::collections::BTreeSet<usize>,
+    pub parts: [Vec<(String, Table)>; 2],
     saved: [blake3::Hash; 2],
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct TableRules {
+    pub by_name: bool,
+    pub mapping: Vec<[String; 2]>,
+    pub ignored: Vec<String>,
+    pub tolerance: Option<f64>,
+}
+
 impl TableFiles {
     pub fn load(s: &Spec) -> Result<Self> {
-        let [a, b] = s.paths().map(Source::read);
-        let sources = [a?, b?];
-        ensure!(sources.iter().all(|src| !src.file.is_binary), "非文本表格");
+        let [a, b] = s.paths().map(|path| match super::table_import::kind(path) {
+            Some(kind) => Ok((Source::blank(), super::table_import::load(path, kind)?)),
+            None => {
+                let source = Source::read(path)?;
+                ensure!(!source.file.is_binary, "非文本表格");
+                Ok((source, Vec::new()))
+            }
+        });
+        let [(a_source, a_parts), (b_source, b_parts)] = [a?, b?];
+        let sources = [a_source, b_source];
+        let parts = [a_parts, b_parts];
         let delimiters = s.paths().map(|v| if ext(v) == "tsv" { '\t' } else { ',' });
-        let tables =
-            [0, 1].map(|side| Table::new(&sources[side].file.text, delimiters[side], false));
+        let tables = [0, 1].map(|side| {
+            if let Some((_, part)) = parts[side]
+                .get(s.table_parts[side])
+                .or_else(|| parts[side].first())
+            {
+                part.clone()
+            } else {
+                Table::new(&sources[side].file.text, delimiters[side], false)
+            }
+        });
         let saved = [0, 1].map(|side| {
             blake3::hash(csvcmp::serialize_csv(&tables[side], delimiters[side]).as_bytes())
         });
@@ -37,30 +70,115 @@ impl TableFiles {
             delimiters,
             hide_equal_columns: false,
             anchors: vec![],
+            columns: vec![],
+            header_changes: Default::default(),
+            parts,
             saved,
         })
     }
-    pub fn rows(&mut self, key: Option<&str>) -> (Vec<Row>, String) {
-        let [a, b] = &self.tables;
-        let (aligned, stats) = if self.anchors.is_empty() {
-            csvcmp::align_tables(a, b, key)
-        } else {
-            csvcmp::align_at_rows(a, b, key, &self.anchors)
+
+    pub fn read_only(&self) -> bool {
+        self.parts.iter().any(|parts| !parts.is_empty())
+    }
+
+    pub fn select_part(&mut self, side: usize, index: usize) -> Result<()> {
+        let Some((_, table)) = self.parts[side].get(index) else {
+            anyhow::bail!("工作表或 HTML 表格不存在")
         };
+        self.tables[side] = table.clone();
+        self.anchors.clear();
+        Ok(())
+    }
+    pub fn rows(&mut self, key: Option<&str>, rules: &TableRules) -> (Vec<Row>, String) {
+        let [a, b] = &self.tables;
+        self.columns = self.column_pairs(rules);
+        let keys = self.keys(key, rules);
+        let (mut aligned, mut stats) = if self.anchors.is_empty() {
+            csvcmp::align_tables_keys(
+                a,
+                b,
+                keys.as_ref()
+                    .map(|keys| keys.each_ref().map(String::as_str)),
+            )
+        } else {
+            csvcmp::align_at_rows(
+                a,
+                b,
+                keys.as_ref()
+                    .map(|keys| keys.each_ref().map(String::as_str)),
+                &self.anchors,
+            )
+        };
+        let included = self
+            .columns
+            .iter()
+            .map(|pair| {
+                ![0, 1].into_iter().any(|side| {
+                    pair[side]
+                        .and_then(|i| self.tables[side].headers.get(i))
+                        .is_some_and(|name| rules.ignored.contains(name))
+                })
+            })
+            .collect::<Vec<_>>();
+        let mapped = rules.by_name || !rules.mapping.is_empty();
+        self.header_changes = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pair)| {
+                let [left, right] = [0, 1]
+                    .map(|side| pair[side].and_then(|col| self.tables[side].headers.get(col)));
+                let different = left != right && (!mapped || left.is_none() || right.is_none());
+                (included[i] && different).then_some(i)
+            })
+            .collect();
+        if rules.by_name
+            || !rules.mapping.is_empty()
+            || !rules.ignored.is_empty()
+            || rules.tolerance.is_some()
+        {
+            stats.modified = 0;
+            stats.same = 0;
+            for row in &mut aligned {
+                if let (Some(l), Some(r)) = (row.a_no, row.b_no) {
+                    row.changed_cols = self
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, pair)| {
+                            let l = pair[0].and_then(|col| a.rows[l].get(col));
+                            let r = pair[1].and_then(|col| b.rows[r].get(col));
+                            (included[i] && !same_cell(l, r, rules.tolerance)).then_some(i)
+                        })
+                        .collect();
+                    row.status = if row.changed_cols.is_empty() {
+                        stats.same += 1;
+                        RowStatus::Same
+                    } else {
+                        stats.modified += 1;
+                        RowStatus::Modified
+                    };
+                }
+            }
+        }
         self.aligned = aligned;
         let changed = self.visible_columns();
-        let render = |cells: &[String]| {
-            cells
+        let render = |side: usize, cells: &[String]| {
+            self.columns
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| changed.as_ref().is_none_or(|set| set.contains(i)))
-                .map(|(_, s)| s.replace(['\r', '\n'], " ↵ "))
+                .map(|(_, pair)| {
+                    pair[side]
+                        .and_then(|i| cells.get(i))
+                        .map_or_else(String::new, |s| s.replace(['\r', '\n'], " ↵ "))
+                })
                 .collect::<Vec<_>>()
                 .join("   │   ")
         };
         let mut rows = vec![Row::new(
-            vec![render(&a.headers), render(&b.headers)],
-            if a.headers == b.headers {
+            vec![render(0, &a.headers), render(1, &b.headers)],
+            if self.header_changes.is_empty() {
                 Tag::Equal
             } else {
                 Tag::Replace
@@ -73,8 +191,12 @@ impl TableFiles {
                 RowStatus::RightOnly => Tag::Insert,
                 RowStatus::Modified => Tag::Replace,
             };
-            let cells = [r.a_no.map(|i| &a.rows[i]), r.b_no.map(|i| &b.rows[i])]
-                .map(|v| v.map(|v| render(v)).unwrap_or_default());
+            let indices = [r.a_no, r.b_no];
+            let cells = [0, 1].map(|side| {
+                indices[side]
+                    .map(|row| render(side, &self.tables[side].rows[row]))
+                    .unwrap_or_default()
+            });
             rows.push(Row::new(cells.into(), tag));
         }
         (
@@ -86,24 +208,99 @@ impl TableFiles {
         )
     }
 
+    pub fn keys(&self, key: Option<&str>, rules: &TableRules) -> Option<[String; 2]> {
+        let key = key?;
+        if rules.by_name || !rules.mapping.is_empty() {
+            let left = self.column_index(0, key)?;
+            let right = self
+                .column_pairs(rules)
+                .into_iter()
+                .find_map(|[l, r]| (l == Some(left)).then_some(r).flatten())?;
+            Some([left.to_string(), right.to_string()])
+        } else {
+            Some([key.to_owned(), key.to_owned()])
+        }
+    }
+
+    pub fn column_index(&self, side: usize, key: &str) -> Option<usize> {
+        let headers = &self.tables[side].headers;
+        key.parse::<usize>().map_or_else(
+            |_| headers.iter().position(|h| h == key),
+            |i| (i < headers.len()).then_some(i),
+        )
+    }
+
+    fn column_pairs(&self, rules: &TableRules) -> Vec<[Option<usize>; 2]> {
+        let widths = self.tables.each_ref().map(|table| {
+            table
+                .rows
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .max(table.headers.len())
+        });
+        if !rules.by_name && rules.mapping.is_empty() {
+            return (0..widths[0].max(widths[1]))
+                .map(|i| widths.map(|width| (i < width).then_some(i)))
+                .collect();
+        }
+        let mut pairs = (0..widths[0]).map(|i| [Some(i), None]).collect::<Vec<_>>();
+        let mut remaining = (0..widths[1]).collect::<std::collections::BTreeSet<_>>();
+        for [left, right] in &rules.mapping {
+            if let (Some(l), Some(r)) = (self.column_index(0, left), self.column_index(1, right)) {
+                if pairs[l][1].is_none() && remaining.remove(&r) {
+                    pairs[l][1] = Some(r);
+                }
+            }
+        }
+        for (i, pair) in pairs.iter_mut().enumerate() {
+            if pair[1].is_some() {
+                continue;
+            }
+            let header = self.tables[0].headers.get(i);
+            let matching = remaining
+                .iter()
+                .copied()
+                .find(|&r| header == self.tables[1].headers.get(r));
+            if let Some(r) = matching {
+                remaining.remove(&r);
+                pair[1] = Some(r);
+            }
+        }
+        pairs.extend(remaining.into_iter().map(|r| [None, Some(r)]));
+        pairs
+    }
+
+    pub fn display_columns(&self) -> &[[Option<usize>; 2]] {
+        &self.columns
+    }
+
+    pub fn matching_column(&self, side: usize, physical: usize) -> Option<usize> {
+        self.columns
+            .iter()
+            .find(|pair| pair[side] == Some(physical))?
+            .get(1 - side)
+            .copied()
+            .flatten()
+    }
+
     pub fn visible_columns(&self) -> Option<std::collections::BTreeSet<usize>> {
         if !self.hide_equal_columns {
             return None;
         }
-        let [a, b] = &self.tables;
-        let width = a.headers.len().max(b.headers.len());
         if self
             .aligned
             .iter()
             .any(|r| matches!(r.status, RowStatus::LeftOnly | RowStatus::RightOnly))
         {
-            return Some((0..width).collect());
+            return Some((0..self.columns.len()).collect());
         }
         Some(
             self.aligned
                 .iter()
                 .flat_map(|r| r.changed_cols.iter().copied())
-                .chain((0..width).filter(|&i| a.headers.get(i) != b.headers.get(i)))
+                .chain(self.header_changes.iter().copied())
                 .collect(),
         )
     }
@@ -144,9 +341,23 @@ impl TableFiles {
     }
 }
 
+fn same_cell(left: Option<&String>, right: Option<&String>, tolerance: Option<f64>) -> bool {
+    let [left, right] = [left, right].map(|value| value.map(String::as_str).unwrap_or_default());
+    if left == right {
+        return true;
+    }
+    tolerance.is_some_and(|limit| {
+        let (Ok(a), Ok(b)) = (left.trim().parse::<f64>(), right.trim().parse::<f64>()) else {
+            return false;
+        };
+        a.is_finite() && b.is_finite() && (a - b).abs() <= limit
+    })
+}
+
 pub struct HexFiles {
     pub bytes: [Vec<u8>; 2],
     pub saved: [Option<blake3::Hash>; 2],
+    alignment: Option<Vec<[Range<usize>; 2]>>,
 }
 impl HexFiles {
     pub fn load(s: &Spec) -> Result<Self> {
@@ -154,45 +365,69 @@ impl HexFiles {
         let bytes = [a?, b?];
         let saved =
             [0, 1].map(|side| (!s.paths()[side].is_empty()).then(|| blake3::hash(&bytes[side])));
-        Ok(Self { bytes, saved })
+        Ok(Self {
+            bytes,
+            saved,
+            alignment: None,
+        })
     }
-    pub fn rows(&self, s: &Spec) -> (Vec<Row>, String) {
-        let rows = hexview::build_hex_rows(&self.bytes[0], &self.bytes[1]);
-        let changed = rows.iter().filter(|r| r.diff).count();
-        let summary = format!(
-            "左 {} 字节    右 {} 字节    {changed} 个差异行",
-            self.bytes[0].len(),
-            self.bytes[1].len()
-        );
-        (
-            rows.into_iter()
-                .map(|row| {
-                    let cells = [row.left, row.right].map(|bytes| {
-                        format!(
-                            "{}   {:<50} {}",
-                            hexview::format_offset(row.offset, !s.hex_decimal),
-                            hexview::hex_values_text(&bytes, s.hex_mode),
-                            bytes
-                                .into_iter()
-                                .map(hexview::ascii_byte)
-                                .collect::<String>()
-                        )
-                    });
-                    Row::new(
-                        cells.into(),
-                        if row.diff { Tag::Replace } else { Tag::Equal },
+    pub fn rows(&mut self, s: &Spec) -> (Vec<Row>, String) {
+        let sizes = self.bytes.each_ref().map(Vec::len);
+        let mut limited = false;
+        self.alignment = s.hex_align.then(|| {
+            let (rows, partial) = aligned_hex_rows(&self.bytes[0], &self.bytes[1]);
+            limited = partial;
+            rows
+        });
+        let count = self
+            .alignment
+            .as_ref()
+            .map_or_else(|| sizes[0].max(sizes[1]).div_ceil(16), Vec::len);
+        let mut changed = 0;
+        let rows = (0..count)
+            .map(|row| {
+                let bytes = [0, 1].map(|side| self.line(side, row));
+                let different = bytes[0] != bytes[1];
+                changed += usize::from(different);
+                let cells = [0, 1].map(|side| {
+                    let bytes = bytes[side];
+                    if s.hex_align && bytes.is_empty() {
+                        return String::new();
+                    }
+                    format!(
+                        "{}   {:<50} {}",
+                        hexview::format_offset(self.range(side, row).start, !s.hex_decimal),
+                        hexview::hex_values_text(bytes, s.hex_mode),
+                        bytes
+                            .iter()
+                            .copied()
+                            .map(hexview::ascii_byte)
+                            .collect::<String>()
                     )
-                })
-                .collect(),
-            summary,
-        )
+                });
+                Row::new(
+                    cells.into(),
+                    if different { Tag::Replace } else { Tag::Equal },
+                )
+            })
+            .collect();
+        let mut summary = format!(
+            "左 {} 字节    右 {} 字节    {changed} 个差异行",
+            sizes[0], sizes[1]
+        );
+        if limited {
+            summary.push_str(" · 内容对齐未覆盖全部差异");
+        }
+        (rows, summary)
     }
     pub fn replace_line(&mut self, side: usize, line: usize, value: &[u8]) -> Result<()> {
-        let start = line * 16;
+        let range = self.range(side, line);
         let bytes = &mut self.bytes[side];
-        ensure!(start <= bytes.len(), "目标未到达此偏移，请先复制前面的字节");
-        let end = (start + 16).min(bytes.len());
-        bytes.splice(start..end, value.iter().copied());
+        ensure!(
+            range.start <= bytes.len(),
+            "目标未到达此偏移，请先复制前面的字节"
+        );
+        bytes.splice(range, value.iter().copied());
         Ok(())
     }
     pub fn is_modified(&self, side: usize) -> bool {
@@ -203,8 +438,58 @@ impl HexFiles {
     }
     pub fn line(&self, side: usize, line: usize) -> &[u8] {
         let bytes = &self.bytes[side];
-        &bytes[(line * 16).min(bytes.len())..((line + 1) * 16).min(bytes.len())]
+        let range = self.range(side, line);
+        &bytes[range.start.min(bytes.len())..range.end.min(bytes.len())]
     }
+    pub fn range(&self, side: usize, line: usize) -> Range<usize> {
+        if let Some(alignment) = &self.alignment {
+            let end = self.bytes[side].len();
+            return alignment
+                .get(line)
+                .map_or(end..end, |pair| pair[side].clone());
+        }
+        let start = line * 16;
+        start..(start + 16).min(self.bytes[side].len()).max(start)
+    }
+}
+
+fn aligned_hex_rows(left: &[u8], right: &[u8]) -> (Vec<[Range<usize>; 2]>, bool) {
+    let prefix = left.iter().zip(right).take_while(|(l, r)| l == r).count();
+    let suffix = left[prefix..]
+        .iter()
+        .rev()
+        .zip(right[prefix..].iter().rev())
+        .take_while(|(l, r)| l == r)
+        .count();
+    let ends = [left.len() - suffix, right.len() - suffix];
+    let [a, b] = [&left[prefix..ends[0]], &right[prefix..ends[1]]];
+    let mut rows = Vec::new();
+    let mut push = |ranges: [Range<usize>; 2]| {
+        for offset in (0..ranges[0].len().max(ranges[1].len())).step_by(16) {
+            rows.push(
+                ranges
+                    .each_ref()
+                    .map(|r| (r.start + offset).min(r.end)..(r.start + offset + 16).min(r.end)),
+            );
+        }
+    };
+    push([0..prefix, 0..prefix]);
+    // Bound the extra work for very different large files. Common ends are
+    // still aligned, and the middle can always be inspected by offset.
+    let limited = if a.is_empty() || b.is_empty() || a.len() + b.len() > 2 * 1024 * 1024 {
+        push([prefix..ends[0], prefix..ends[1]]);
+        !a.is_empty() && !b.is_empty()
+    } else {
+        let deadline = Instant::now() + Duration::from_millis(120);
+        for op in
+            similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, Some(deadline))
+        {
+            push([op.old_range(), op.new_range()].map(|r| prefix + r.start..prefix + r.end));
+        }
+        Instant::now() >= deadline
+    };
+    push([ends[0]..left.len(), ends[1]..right.len()]);
+    (rows, limited)
 }
 
 pub fn parse_hex(value: &str) -> Result<Vec<u8>> {

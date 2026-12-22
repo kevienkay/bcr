@@ -177,6 +177,17 @@ pub fn build_plan(
     let mut dst_map = dst_vfs
         .scan(filter)
         .map_err(|e| format!("扫描目标目录失败: {}", e))?;
+    if filter.folder.active() {
+        return folder_plan(
+            mode,
+            compare_content,
+            src_vfs,
+            dst_vfs,
+            filter,
+            &src_map,
+            &dst_map,
+        );
+    }
 
     // A7 忽略文件夹结构：按 basename 对齐（同名文件跨目录配对），
     // 并把两侧 map 重建为 basename → (真实 rel, meta)
@@ -389,6 +400,73 @@ pub fn build_plan(
         }
     }
 
+    Ok(plan)
+}
+
+fn folder_plan(
+    mode: &str,
+    compare_content: bool,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    filter: &Filter,
+    left_map: &std::collections::BTreeMap<String, crate::fsscan::FileMeta>,
+    right_map: &std::collections::BTreeMap<String, crate::fsscan::FileMeta>,
+) -> Result<Vec<SyncOp>, String> {
+    filter.folder.validate().map_err(|e| e.to_string())?;
+    let mut plan = Vec::new();
+    let copy = |src: String, dst: String, from_src| SyncOp::Copy {
+        src_rel: (src != dst).then_some(src),
+        rel: dst,
+        from_src,
+    };
+    for pair in filter.folder.align(left_map, right_map) {
+        let op = match pair {
+            (Some(l), Some(r)) => {
+                let (a, b) = (&left_map[&l], &right_map[&r]);
+                let same = if a.size != b.size {
+                    false
+                } else if compare_content || mode == "mirror" && a.mtime == b.mtime {
+                    if l == r {
+                        crate::vfs::content_equal_vfs(left, right, &l)
+                            .map_err(|e| format!("读取 {l} 失败: {e}"))?
+                    } else {
+                        let lh = left.hash(&l).map_err(|e| format!("读取 {l} 失败: {e}"))?;
+                        let rh = right.hash(&r).map_err(|e| format!("读取 {r} 失败: {e}"))?;
+                        lh == rh
+                    }
+                } else {
+                    a.mtime == b.mtime
+                };
+                if same {
+                    continue;
+                }
+                match mode {
+                    "mirror" => copy(l, r, true),
+                    "update" if a.mtime >= b.mtime => copy(l, r, true),
+                    "update" => SyncOp::Skip {
+                        rel: r,
+                        reason: t(Key::ReasonDstNewer),
+                    },
+                    _ if a.mtime > b.mtime => copy(l, r, true),
+                    _ if b.mtime > a.mtime => copy(r, l, false),
+                    _ => SyncOp::Conflict { rel: r },
+                }
+            }
+            (Some(l), None) if right_map.contains_key(&l) => SyncOp::Conflict { rel: l },
+            (Some(l), None) => copy(l.clone(), l, true),
+            (None, Some(r)) => match mode {
+                "mirror" if !left_map.contains_key(&r) => SyncOp::Delete { rel: r },
+                "update" => SyncOp::Skip {
+                    rel: r,
+                    reason: t(Key::ReasonDstOnly),
+                },
+                _ if left_map.contains_key(&r) => SyncOp::Conflict { rel: r },
+                _ => copy(r.clone(), r, false),
+            },
+            (None, None) => unreachable!(),
+        };
+        plan.push(op);
+    }
     Ok(plan)
 }
 

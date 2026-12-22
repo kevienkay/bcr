@@ -15,6 +15,8 @@ use std::{rc::Rc, time::Duration};
 mod advanced;
 #[path = "edit_commands.rs"]
 mod edit_commands;
+#[path = "locations.rs"]
+mod locations;
 #[path = "operations.rs"]
 mod operations;
 #[path = "rules.rs"]
@@ -29,12 +31,28 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
         let sources = text.each_ref().map(|s| Source::decode(s.as_bytes()));
         return Ok(Loaded::Text(Box::new((
             sources,
-            engine::compare_aligned(text.clone(), &spec.opts, &[], &spec.replacements)?,
+            spec.compare_text(text.clone())?,
         ))));
     }
     match spec.kind {
         Kind::Diff | Kind::Edit | Kind::Patch => {
+            let inspection = spec.inspection();
             let [a, b] = [0, 1].map(|side| {
+                let path = spec.file_name(side);
+                let document = spec.kind != Kind::Patch && super::document_import::supports(path);
+                if !path.is_empty() && (inspection.is_some() || document) {
+                    if spec.member[side].is_empty() {
+                        crate::encoding::check_size(path)?;
+                    }
+                    let bytes = spec.read_bytes(side)?;
+                    let text = match inspection {
+                        Some(format) => format.text(&bytes)?,
+                        None => super::document_import::text(path, &bytes)?,
+                    };
+                    let mut source = Source::decode(text.as_bytes());
+                    source.writable = false;
+                    return Ok(source);
+                }
                 if !spec.member[side].is_empty() {
                     Ok(Source::decode(&spec.read_bytes(side)?))
                 } else {
@@ -58,10 +76,38 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
                 sources[1].file.text = patch.right;
             }
             let text = sources.each_ref().map(|s| s.file.text.clone());
-            let model = engine::compare_aligned(text, &spec.opts, &[], &spec.replacements)?;
+            let model = spec.compare_text(text)?;
             Ok(Loaded::Text(Box::new((sources, model))))
         }
         kind => Ok(Loaded::Grid(kind, Box::new(Data::load(spec)?))),
+    }
+}
+
+impl Spec {
+    fn inspection(&self) -> Option<super::inspect::Format> {
+        if self.kind == Kind::Diff {
+            return super::inspect::Format::pair([self.file_name(0), self.file_name(1)]);
+        }
+        None
+    }
+
+    fn file_name(&self, side: usize) -> &str {
+        if self.member[side].is_empty() {
+            self.paths()[side]
+        } else {
+            &self.member[side]
+        }
+    }
+
+    fn compare_text(&self, text: [String; 2]) -> anyhow::Result<Model> {
+        engine::compare_aligned(
+            text,
+            &self.opts,
+            &[],
+            &self.replacements,
+            &self.importance,
+            [0, 1].map(|side| self.file_name(side)),
+        )
     }
 }
 
@@ -86,6 +132,8 @@ pub(super) struct Page {
     rules_open: bool,
     pattern_flags: [bool; 2],
     patterns: [Entity<InputState>; 2],
+    folder_fields: [Entity<InputState>; 4],
+    importance_pattern: Entity<InputState>,
     status: String,
     observed_scroll: [f64; 2],
     observed_wrap: [usize; 2],
@@ -101,6 +149,7 @@ pub(super) struct Page {
     operations: bool,
     option: Entity<InputState>,
     pub busy: bool,
+    sync_failures: Vec<String>,
     pub(super) output: Entity<EditorState>,
     generated_output: String,
     saved_output: Option<String>,
@@ -132,7 +181,13 @@ impl Page {
     }
     fn editable(&self) -> bool {
         matches!(self.spec.kind, Kind::Diff | Kind::Edit)
+            && self.spec.inspection().is_none()
             && self.spec.member.iter().all(String::is_empty)
+            && !self
+                .spec
+                .paths()
+                .into_iter()
+                .any(super::document_import::supports)
     }
     pub fn new(spec: Spec, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut p = Self::shell(spec, w, cx);
@@ -158,6 +213,9 @@ impl Page {
             .unwrap_or_default();
         let patterns = ["*.rs, *.toml", "target/**, *.log"]
             .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
+        let folder_fields = ["txt=md; jpg=png", "字节", "字节", "天"]
+            .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
+        let importance_pattern = cx.new(|cx| InputState::new(window, cx));
         let editors = [0, 1].map(|_| {
             cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -205,6 +263,15 @@ impl Page {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &importance_pattern,
+            window,
+            |p, _, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    p.apply_importance_pattern(w, cx);
+                }
+            },
+        ));
         for input in [
             &search,
             &replacement,
@@ -212,7 +279,11 @@ impl Page {
             &option,
             &patterns[0],
             &patterns[1],
-        ] {
+            &importance_pattern,
+        ]
+        .into_iter()
+        .chain(folder_fields.iter())
+        {
             let handle = input.read(cx).focus_handle(cx).clone();
             subs.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
             subs.push(cx.observe_in(input, window, |_, _, _, cx| cx.notify()));
@@ -276,6 +347,8 @@ impl Page {
             wrap: settings.wrap_text,
             rules_open: false,
             patterns,
+            folder_fields,
+            importance_pattern,
             pattern_flags: [true, false],
             status: String::new(),
             observed_scroll: [0.; 2],
@@ -292,6 +365,7 @@ impl Page {
             operations: false,
             option,
             busy: false,
+            sync_failures: Vec::new(),
             output,
             generated_output: String::new(),
             saved_output: None,
@@ -334,6 +408,7 @@ impl Page {
         self.filter = 0;
         self.modified = [false; 2];
         self.status.clear();
+        self.sync_failures.clear();
         self.bookmarks = [None; 2];
         self.anchors.clear();
         self.anchor_start = None;
@@ -416,6 +491,8 @@ impl Page {
         let opts = self.spec.opts.clone();
         let anchors = self.anchors.clone();
         let replacements = self.spec.replacements.clone();
+        let importance = self.spec.importance.clone();
+        let paths = [0, 1].map(|side| self.spec.file_name(side).to_owned());
         // Dropping the previous task cancels its continuation, including any pending install.
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
             if debounce {
@@ -432,7 +509,14 @@ impl Page {
             };
             let result = cx
                 .background_spawn(async move {
-                    engine::compare_aligned(text, &opts, &anchors, &replacements)
+                    engine::compare_aligned(
+                        text,
+                        &opts,
+                        &anchors,
+                        &replacements,
+                        &importance,
+                        paths.each_ref().map(String::as_str),
+                    )
                 })
                 .await;
             let _ = page.update_in(cx, |this, w, cx| match result {
@@ -508,13 +592,22 @@ impl Page {
                     ),
                     ..Default::default()
                 };
-                spans.set(
-                    model.highlights[side]
-                        .iter()
-                        .map(|r| TextDecoration::new(r.clone(), style))
-                        .collect(),
-                    cx,
-                );
+                let mut decorations = model.highlights[side]
+                    .iter()
+                    .map(|r| TextDecoration::new(r.clone(), style))
+                    .collect::<Vec<_>>();
+                if !model.hide_unimportant {
+                    let minor = HighlightStyle {
+                        background_color: Some(rgb(0x4586c6).opacity(0.25).into()),
+                        ..Default::default()
+                    };
+                    decorations.extend(
+                        model.unimportant_highlights[side]
+                            .iter()
+                            .map(|r| TextDecoration::new(r.clone(), minor)),
+                    );
+                }
+                spans.set(decorations, cx);
             }
             if self.spec.kind == Kind::Edit {
                 d.clear(cx)
@@ -730,13 +823,22 @@ impl Page {
         let mut text = m.text.clone();
         let opts = self.spec.opts.clone();
         let replacements = self.spec.replacements.clone();
+        let importance = self.spec.importance.clone();
+        let paths = [0, 1].map(|side| self.spec.file_name(side).to_owned());
         let copied_range = range.clone();
         // Prepare the new alignment before changing the editors so every frame
         // has matching text, spacers, and highlights.
         let job = cx.background_spawn(async move {
             text[to].replace_range(copied_range, &value);
             (
-                engine::compare_aligned(text, &opts, &[], &replacements),
+                engine::compare_aligned(
+                    text,
+                    &opts,
+                    &[],
+                    &replacements,
+                    &importance,
+                    paths.each_ref().map(String::as_str),
+                ),
                 value,
             )
         });
@@ -1049,11 +1151,21 @@ impl Page {
         .detach();
     }
 
-    fn set_side_path(&mut self, side: usize, path: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_side_path(
+        &mut self,
+        side: usize,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.spec.kind == Kind::Dir {
             self.directory_back
                 .push([self.spec.left.clone(), self.spec.right.clone()]);
             self.directory_forward.clear();
+        }
+        if self.spec.paths()[side] != path {
+            self.spec.folder.pairs.clear();
+            self.spec.table_parts[side] = 0;
         }
         if side == 0 {
             self.spec.left = path
@@ -1111,40 +1223,30 @@ impl Page {
             }
             self.apply_filter(cx);
         } else if let Some(f) = &r.file {
-            let [l, r] = self
-                .spec
-                .paths()
-                .map(|root| Path::new(root).join(&f.rel).to_string_lossy().into_owned());
+            let rel = [0, 1].map(|side| f.side_path(side));
+            let paths = self.spec.paths();
             if !self.spec.paths().iter().all(|p| Path::new(p).is_dir()) {
                 let mut spec = Spec {
                     opts: self.spec.opts.clone(),
                     ..Default::default()
                 };
-                if f.left.is_some() {
-                    spec.left = self.spec.left.clone();
-                    spec.member[0] = f.rel.clone();
-                }
-                if f.right.is_some() || f.moved_to.is_some() {
-                    spec.right = self.spec.right.clone();
-                    spec.member[1] = f.moved_to.clone().unwrap_or_else(|| f.rel.clone());
-                }
+                spec.left = rel[0].map_or_else(String::new, |_| paths[0].to_owned());
+                spec.right = rel[1].map_or_else(String::new, |_| paths[1].to_owned());
+                spec.member = rel.map(|p| p.unwrap_or_default().to_owned());
                 cx.emit(spec);
                 return;
             }
-            if f.moved_to.is_some() || f.left.is_some() && f.right.is_some() {
-                let r = f.moved_to.as_ref().map_or(r, |path| {
-                    Path::new(&self.spec.right)
-                        .join(path)
-                        .to_string_lossy()
-                        .into_owned()
-                });
-                let mut spec = Spec::pair(l, r);
+            let [l, r] = [0, 1].map(|side| {
+                rel[side].map(|path| Path::new(paths[side]).join(path).display().to_string())
+            });
+            if let [Some(l), Some(r)] = [&l, &r] {
+                let mut spec = Spec::pair(l.clone(), r.clone());
                 spec.opts = self.spec.opts.clone();
                 cx.emit(spec)
             } else {
                 cx.emit(Spec {
                     kind: Kind::Edit,
-                    left: if f.left.is_some() { l } else { r },
+                    left: l.or(r).unwrap_or_default(),
                     ..Default::default()
                 })
             }
@@ -1163,9 +1265,14 @@ impl Page {
                 "enter" if self.spec.kind == Kind::Diff => self.toggle_rules(w, cx),
                 "enter" => self.apply_patterns(w, cx),
                 _ if self
-                    .patterns
-                    .iter()
-                    .any(|p| p.read(cx).focus_handle(cx).is_focused(w)) =>
+                    .importance_pattern
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+                    || self
+                        .patterns
+                        .iter()
+                        .any(|p| p.read(cx).focus_handle(cx).is_focused(w)) =>
                 {
                     return
                 }

@@ -17,7 +17,7 @@ const LIGHT_THEME: &str = "InspiredGitHub";
 static SYNTAXES: OnceLock<syntect::parsing::SyntaxSet> = OnceLock::new();
 static THEMES: OnceLock<syntect::highlighting::ThemeSet> = OnceLock::new();
 
-fn syntaxes() -> &'static syntect::parsing::SyntaxSet {
+pub(crate) fn syntaxes() -> &'static syntect::parsing::SyntaxSet {
     SYNTAXES.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
 }
 

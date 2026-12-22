@@ -7,6 +7,10 @@ pub struct GuiArgs {
     /// 右侧文件/目录
     pub right: Option<String>,
 
+    /// 从文件管理器打开所选文件或文件夹，按顺序每两个建一个比较标签。
+    #[arg(long, num_args = 0.., conflicts_with_all = ["left", "right", "workspace", "edit", "merge", "merge_dir", "patch"])]
+    pub open: Vec<String>,
+
     /// 三路合并：BASE LEFT RIGHT（三个位置参数）
     #[arg(long = "merge", num_args = 3, value_names = ["BASE", "LEFT", "RIGHT"])]
     pub merge: Option<Vec<String>>,
@@ -43,8 +47,7 @@ pub struct GuiArgs {
     #[arg(long = "merge-dir", num_args = 4, value_names = ["BASE", "LEFT", "RIGHT", "OUT"])]
     pub merge_dir: Option<Vec<String>>,
 
-    /// P65：启动时载入工作空间文件（TOML，含多个会话标签）——
-    /// 「移动标签页到新窗口」用它在新区进程里重建被移动的标签。
+    /// 启动时载入工作空间文件（TOML）。
     #[arg(long = "workspace")]
     pub workspace: Option<String>,
 }

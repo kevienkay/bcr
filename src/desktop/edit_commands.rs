@@ -39,8 +39,10 @@ impl Page {
             &self.option,
             &self.patterns[0],
             &self.patterns[1],
+            &self.importance_pattern,
         ]
         .into_iter()
+        .chain(self.folder_fields.iter())
         .map(|input| input.read(cx))
         .find(|s| s.focus_handle(cx).is_focused(w))
     }
@@ -71,7 +73,8 @@ impl Page {
             !self.grid.selected.is_empty()
         };
         let table = self.grid.data.table.as_ref();
-        let changes_grid = self.spec.member.iter().all(String::is_empty);
+        let changes_grid = self.spec.member.iter().all(String::is_empty)
+            && !table.is_some_and(|table| table.read_only());
         let valid_cell = self.selected_cell.is_some_and(|(i, side, col)| {
             row == Some(i)
                 && side == self.side
@@ -106,11 +109,10 @@ impl Page {
                         && (valid_cell
                             || hex_row
                             || row.is_some_and(|i| {
-                                self.grid
-                                    .data
-                                    .hex
-                                    .as_ref()
-                                    .is_some_and(|h| i * 16 == h.bytes[self.side].len())
+                                self.grid.data.hex.as_ref().is_some_and(|h| {
+                                    self.spec.hex_align
+                                        || h.range(self.side, i).start == h.bytes[self.side].len()
+                                })
                             }))
             }
             SelectAll => {
@@ -196,11 +198,19 @@ impl Page {
             CellCopy(to) => {
                 changes_grid
                     && valid_cell
-                    && self.selected_cell.is_some_and(|(r, _, col)| {
+                    && self.selected_cell.is_some_and(|(r, side, col)| {
                         table.is_some_and(|t| {
-                            t.cells(1 - to, r).is_some_and(|cells| col < cells.len())
+                            let Some(other) = t.matching_column(side, col) else {
+                                return false;
+                            };
+                            let [src, dst] = if side == to {
+                                [other, col]
+                            } else {
+                                [col, other]
+                            };
+                            t.cells(1 - to, r).is_some_and(|cells| src < cells.len())
                                 && t.cells(to, r).is_some()
-                                && col < t.tables[to].headers.len()
+                                && dst < t.tables[to].headers.len()
                         })
                     })
             }
@@ -550,7 +560,8 @@ impl Page {
         let mut changes = Vec::new();
         let mut edits = Vec::new();
         for row in rows {
-            let start = row * 16;
+            let range = hex.range(side, row);
+            let start = range.start;
             if start > size {
                 if copy && !hex.line(1 - side, row).is_empty() {
                     // Extend a selected range only when the preceding range reaches this offset.
@@ -563,13 +574,9 @@ impl Page {
                 }
             }
             if copy {
-                edits.push((
-                    start,
-                    (start + 16).min(size).max(start),
-                    hex.line(1 - side, row).to_vec(),
-                ));
-            } else if start < size || paste.is_some() && start == size {
-                edits.push((start, (start + 16).min(size), Vec::new()));
+                edits.push((start, range.end, hex.line(1 - side, row).to_vec()));
+            } else if !range.is_empty() || paste.is_some() && start <= size {
+                edits.push((start, range.end, Vec::new()));
             }
         }
         if let Some(value) = paste {
@@ -894,7 +901,8 @@ impl Page {
         let Some(table) = self.grid.data.table.as_mut() else {
             return;
         };
-        (self.grid.data.rows, self.grid.data.summary) = table.rows(self.spec.csv_key.as_deref());
+        (self.grid.data.rows, self.grid.data.summary) =
+            table.rows(self.spec.csv_key.as_deref(), &self.spec.table_rules);
         self.grid.data.table_columns = table.visible_columns();
         self.selected_cell = None;
         self.cell = None;
@@ -1191,7 +1199,7 @@ impl Page {
                 std::mem::swap(&mut snapshot, &mut t.tables[side]);
                 t.anchors.clear();
                 (self.grid.data.rows, self.grid.data.summary) =
-                    t.rows(self.spec.csv_key.as_deref());
+                    t.rows(self.spec.csv_key.as_deref(), &self.spec.table_rules);
                 self.grid.data.table_columns = t.visible_columns();
                 self.modified[side] = t.is_modified(side);
                 Change::Table(side, snapshot)

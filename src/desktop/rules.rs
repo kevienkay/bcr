@@ -16,6 +16,9 @@ impl Page {
         self.rules_open = !self.rules_open;
         if self.rules_open {
             self.operations = false;
+            self.importance_pattern.update(cx, |s, cx| {
+                s.set_value(self.spec.importance.pattern.clone(), w, cx);
+            });
             self.pattern_flags = [
                 self.spec.compare_content.unwrap_or(true),
                 self.spec.detect_moves.unwrap_or(false),
@@ -27,9 +30,42 @@ impl Page {
             {
                 field.update(cx, |s, cx| s.set_value(values.join(", "), w, cx));
             }
+            let folder = &self.spec.folder;
+            let numbers = [
+                folder.min_size,
+                folder.max_size,
+                folder.modified_days.map(u64::from),
+            ];
+            let mapping = folder
+                .extensions
+                .iter()
+                .map(|[l, r]| format!("{l}={r}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            for (field, value) in self.folder_fields.iter().zip(
+                std::iter::once(mapping)
+                    .chain(numbers.map(|n| n.map_or_else(String::new, |n| n.to_string()))),
+            ) {
+                field.update(cx, |s, cx| s.set_value(value, w, cx));
+            }
         }
         self.focus.focus(w, cx);
         cx.notify();
+    }
+
+    pub(super) fn apply_importance_pattern(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.spec.kind != Kind::Diff || self.loading || self.busy {
+            return;
+        }
+        let pattern = self.importance_pattern.read(cx).value();
+        if let Err(error) = regex::Regex::new(&pattern) {
+            self.status = format!("{} · {error}", tr("无效的正则表达式"));
+            cx.notify();
+            return;
+        }
+        self.status.clear();
+        self.spec.importance.pattern = pattern.to_string();
+        self.recompare(false, w, cx);
     }
 
     pub(super) fn apply_patterns(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -46,11 +82,117 @@ impl Page {
             cx.notify();
             return;
         }
+        let fields = self
+            .folder_fields
+            .each_ref()
+            .map(|input| input.read(cx).value());
+        let folder = (|| -> anyhow::Result<_> {
+            let mut folder = self.spec.folder.clone();
+            if matches!(self.spec.kind, Kind::Dir | Kind::Sync) {
+                let num = |index: usize| -> anyhow::Result<Option<u64>> {
+                    let value = fields[index].trim();
+                    (!value.is_empty())
+                        .then(|| value.parse::<u64>())
+                        .transpose()
+                        .map_err(|_| anyhow::anyhow!("大小和修改天数需要填写非负整数"))
+                };
+                folder.extensions = fields[0]
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|rule| {
+                        let (left, right) = rule
+                            .split_once('=')
+                            .ok_or_else(|| anyhow::anyhow!("扩展名映射格式为 txt=md"))?;
+                        Ok([left, right].map(|v| v.trim().trim_start_matches('.').to_owned()))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                folder.min_size = num(1)?;
+                folder.max_size = num(2)?;
+                folder.modified_days = num(3)?.map(u32::try_from).transpose()?;
+                folder.validate()?;
+            }
+            Ok(folder)
+        })();
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(e) => {
+                self.status = e.to_string();
+                cx.notify();
+                return;
+            }
+        };
         self.spec.includes = includes;
         self.spec.excludes = excludes;
         self.spec.compare_content = Some(self.pattern_flags[0]);
+        self.spec.folder = folder;
         if self.spec.kind == Kind::Dir {
             self.spec.detect_moves = Some(self.pattern_flags[1]);
+        }
+        self.reload(w, cx);
+    }
+
+    pub(super) fn pair_selected_files(
+        &mut self,
+        remove: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.spec.kind != Kind::Dir || self.loading || self.busy {
+            return;
+        }
+        let selected = self
+            .grid
+            .selected
+            .iter()
+            .filter_map(|&i| {
+                self.grid
+                    .visible
+                    .get(i)
+                    .and_then(|&row| self.grid.data.rows[row].file.as_ref())
+            })
+            .collect::<Vec<_>>();
+        if remove {
+            let before = self.spec.folder.pairs.len();
+            self.spec.folder.pairs.retain(|pair| {
+                !selected
+                    .iter()
+                    .any(|f| f.side_path(0) == Some(&pair[0]) && f.side_path(1) == Some(&pair[1]))
+            });
+            if self.spec.folder.pairs.len() == before {
+                self.status = "请选中手动配对的文件行".into();
+                cx.notify();
+                return;
+            }
+        } else {
+            let paths = match selected.as_slice() {
+                [a, b] => match (
+                    a.side_path(0),
+                    a.side_path(1),
+                    b.side_path(0),
+                    b.side_path(1),
+                ) {
+                    (Some(l), None, None, Some(r)) | (None, Some(r), Some(l), None) => {
+                        Some([l.to_owned(), r.to_owned()])
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(pair) = paths else {
+                self.status = "请选择一项仅左侧文件和一项仅右侧文件".into();
+                cx.notify();
+                return;
+            };
+            let mut folder = self.spec.folder.clone();
+            folder.pairs.retain(|p| p[0] != pair[0] && p[1] != pair[1]);
+            folder.pairs.push(pair);
+            if let Err(error) = folder.validate() {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+            self.spec.folder = folder;
         }
         self.reload(w, cx);
     }
@@ -125,7 +267,47 @@ impl Page {
                         .on_click(cx.listener(|p, _, w, cx| p.toggle_rules(w, cx))),
                 ),
         );
-        if !text {
+        if text {
+            bar = bar.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Checkbox::new("ignore-comments")
+                            .small()
+                            .label(tr("忽略注释"))
+                            .checked(self.spec.importance.comments)
+                            .on_change(cx.listener(|p, &value, w, cx| {
+                                p.spec.importance.comments = value;
+                                p.recompare(false, w, cx);
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("hide-unimportant")
+                            .small()
+                            .label(tr("隐藏不重要差异"))
+                            .checked(self.spec.importance.hide)
+                            .on_change(cx.listener(|p, &value, w, cx| {
+                                p.spec.importance.hide = value;
+                                p.recompare(false, w, cx);
+                            })),
+                    )
+                    .child(tr("不重要内容（行内正则）"))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&self.importance_pattern).small().cleanable(true)),
+                    )
+                    .child(
+                        Button::new("apply-importance")
+                            .small()
+                            .label(tr("应用规则"))
+                            .on_click(cx.listener(|p, _, w, cx| p.apply_importance_pattern(w, cx))),
+                    ),
+            );
+        } else {
             bar = bar.child(
                 div()
                     .flex()
@@ -153,6 +335,46 @@ impl Page {
                             .on_click(cx.listener(|p, _, w, cx| p.apply_patterns(w, cx))),
                     ),
             );
+            if matches!(self.spec.kind, Kind::Dir | Kind::Sync) {
+                bar = bar.child(
+                    div().flex().flex_wrap().gap_2().items_center().children(
+                        ["扩展名映射", "最小大小", "最大大小", "最近修改"]
+                            .into_iter()
+                            .zip(&self.folder_fields)
+                            .enumerate()
+                            .map(|(index, (label, field))| {
+                                div().flex().gap_1().items_center().child(tr(label)).child(
+                                    div()
+                                        .w(px(if index == 0 { 170. } else { 74. }))
+                                        .child(Input::new(field).small().cleanable(true)),
+                                )
+                            }),
+                    ),
+                );
+            }
+            if self.spec.kind == Kind::Dir {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("pair-files")
+                                .small()
+                                .label(tr("配对所选文件"))
+                                .on_click(
+                                    cx.listener(|p, _, w, cx| p.pair_selected_files(false, w, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("unpair-files")
+                                .small()
+                                .label(tr("解除选中配对"))
+                                .on_click(
+                                    cx.listener(|p, _, w, cx| p.pair_selected_files(true, w, cx)),
+                                ),
+                        ),
+                );
+            }
         }
         bar
     }

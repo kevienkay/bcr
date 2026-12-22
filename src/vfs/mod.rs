@@ -41,6 +41,14 @@ pub trait Vfs {
         Ok(Default::default())
     }
 
+    /// 列出根目录的直接子目录，用于交互式导航。
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "此后端不支持逐级浏览",
+        ))
+    }
+
     /// 读取文件全部内容
     fn read(&self, rel: &str) -> io::Result<Vec<u8>>;
 
@@ -219,12 +227,8 @@ pub fn open(spec: &str) -> io::Result<Box<dyn Vfs>> {
         let s = svn::SvnVfs::connect(rest)?;
         return Ok(Box::new(s));
     }
-    if let Some(rest) = spec.strip_prefix("webdav://") {
-        let w = webdav::WebdavVfs::connect(rest)?;
-        return Ok(Box::new(w));
-    }
-    if let Some(rest) = spec.strip_prefix("webdavs://") {
-        let w = webdav::WebdavVfs::connect(rest)?;
+    if spec.starts_with("webdav://") || spec.starts_with("webdavs://") {
+        let w = webdav::WebdavVfs::connect(spec)?;
         return Ok(Box::new(w));
     }
     if let Some(rest) = spec.strip_prefix("s3://") {
@@ -259,6 +263,15 @@ pub fn is_remote(spec: &str) -> bool {
         || spec.starts_with("s3://")
         || spec.starts_with("onedrive://")
         || spec.starts_with("dropbox://")
+}
+
+pub fn split_auth(rest: &str) -> (Option<&str>, &str) {
+    let authority = rest.split('/').next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or((None, rest), |(auth, _)| {
+            (Some(auth), &rest[auth.len() + 1..])
+        })
 }
 
 /// 本地归档路径 → vfs 规范（`zip://…` / `tar://…` / `7z://…`）。
@@ -315,6 +328,16 @@ mod tests {
     #[test]
     fn open_missing_dir_errors() {
         assert!(open("/nonexistent/bcr-vfs-dir").is_err());
+    }
+
+    #[test]
+    fn webdav_adapter_preserves_scheme_and_hides_credentials() {
+        for (location, description) in [
+            ("webdav://test:secret@host/root", "http://host:80/root"),
+            ("webdavs://test:secret@host/root", "https://host:443/root"),
+        ] {
+            assert_eq!(open(location).unwrap().describe(), description);
+        }
     }
 
     #[test]

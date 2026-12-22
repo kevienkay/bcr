@@ -35,6 +35,7 @@ fn norm_rel(rel: &std::path::Path) -> String {
 
 /// glob 过滤规则：include 白名单 + exclude 黑名单
 pub struct Filter {
+    pub(crate) folder: FolderRules,
     include: Option<GlobSet>,
     exclude: Option<GlobSet>,
     /// 原始 include 模式（缓存键用）
@@ -48,6 +49,7 @@ pub struct Filter {
 impl Filter {
     pub fn new(includes: &[String], excludes: &[String]) -> Result<Self, globset::Error> {
         Ok(Filter {
+            folder: FolderRules::default(),
             include: build_set(includes)?,
             exclude: build_set(excludes)?,
             includes: includes.to_vec(),
@@ -78,6 +80,124 @@ impl Filter {
             .as_ref()
             .map(|s| s.is_match(rel))
             .unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct FolderRules {
+    pub pairs: Vec<[String; 2]>,
+    pub extensions: Vec<[String; 2]>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub modified_days: Option<u32>,
+}
+
+type Inventory = BTreeMap<String, FileMeta>;
+type FilePair = (Option<String>, Option<String>);
+
+impl FolderRules {
+    pub fn active(&self) -> bool {
+        self != &Self::default()
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        let error = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if matches!((self.min_size, self.max_size), (Some(min), Some(max)) if min > max) {
+            return Err(error("最小大小不能大于最大大小"));
+        }
+        let mut used = [BTreeSet::new(), BTreeSet::new()];
+        for pair in &self.pairs {
+            for side in 0..2 {
+                let value = pair[side].as_str();
+                if value.is_empty()
+                    || value.contains(['\\', ':'])
+                    || value.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    || !used[side].insert(value)
+                {
+                    return Err(error("手动配对需要唯一且有效的相对路径"));
+                }
+            }
+        }
+        let mut used = [BTreeSet::new(), BTreeSet::new()];
+        for pair in &self.extensions {
+            for side in 0..2 {
+                let value = &pair[side];
+                if value.is_empty()
+                    || value.contains(['.', '/', '\\', ':', '=', ';'])
+                    || value.chars().any(char::is_whitespace)
+                    || !used[side].insert(value)
+                {
+                    return Err(error("扩展名映射需要唯一的扩展名，例如 txt=md"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn align(&self, left: &Inventory, right: &Inventory) -> Vec<FilePair> {
+        let now = SystemTime::now();
+        let mut remaining =
+            [left, right].map(|map| map.keys().map(String::as_str).collect::<BTreeSet<_>>());
+        let mut pairs = Vec::new();
+        let mut match_paths = |left: &str, right: &str| {
+            if remaining[0].contains(left) && remaining[1].contains(right) {
+                remaining[0].remove(left);
+                remaining[1].remove(right);
+                pairs.push((Some(left.to_owned()), Some(right.to_owned())));
+            }
+        };
+        for [left, right] in &self.pairs {
+            match_paths(left, right);
+        }
+        for path in left.keys() {
+            match_paths(path, path);
+        }
+        let extensions = self
+            .extensions
+            .iter()
+            .map(|[l, r]| (l.as_str(), r.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        if !extensions.is_empty() {
+            for path in left.keys() {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                if let Some((_, ext)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) {
+                    if let Some(right) = extensions.get(ext) {
+                        let start = path.len() - ext.len();
+                        match_paths(path, &format!("{}{right}", &path[..start]));
+                    }
+                }
+            }
+        }
+        pairs.extend(
+            remaining[0]
+                .iter()
+                .map(|path| (Some((*path).to_owned()), None)),
+        );
+        pairs.extend(
+            remaining[1]
+                .iter()
+                .map(|path| (None, Some((*path).to_owned()))),
+        );
+        pairs.retain(|(l, r)| {
+            [l.as_ref().map(|p| &left[p]), r.as_ref().map(|p| &right[p])]
+                .into_iter()
+                .flatten()
+                .any(|meta| self.matches(meta, now))
+        });
+        pairs.sort_unstable_by(|(a, b), (c, d)| {
+            a.as_ref().or(b.as_ref()).cmp(&c.as_ref().or(d.as_ref()))
+        });
+        pairs
+    }
+
+    fn matches(&self, meta: &FileMeta, now: SystemTime) -> bool {
+        self.min_size.is_none_or(|v| meta.size >= v)
+            && self.max_size.is_none_or(|v| meta.size <= v)
+            && self.modified_days.is_none_or(|days| {
+                now.duration_since(meta.mtime).unwrap_or_default().as_secs()
+                    <= u64::from(days) * 86_400
+            })
     }
 }
 

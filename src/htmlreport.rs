@@ -3,7 +3,8 @@
 //! 把目录对比结果（compare）渲染为自包含的 HTML 文件：内嵌 CSS、
 //! 统计摘要 + 差异条目表格，浏览器直接打开即可查看。无外部依赖。
 
-use crate::compare::{CompareResult, FileStatus};
+use crate::compare::{CompareResult, FileEntry, FileStatus};
+use std::{fmt::Write, io::Read, path::Path, time::Duration};
 
 /// 把对比结果渲染为自包含 HTML 字符串
 pub fn render_html(
@@ -18,7 +19,7 @@ pub fn render_html(
 /// B3：支持自定义模板与文件级链接的 HTML 渲染。
 /// - template：自定义 HTML 模板路径（占位符 {{TITLE}}/{{SUBTITLE}}/{{SUMMARY}}/{{ROWS}}/{{GENERATED}}/{{VERSION}}）；
 ///   None = 内置默认模板
-/// - link_files：为每个差异条目生成文件级 HTML 报告，行内加链接（BC 文件夹报告 → 文件报告）
+/// - link_files：在同一个 HTML 中加入文件差异和索引链接。
 pub fn render_html_opts(
     left_label: &str,
     right_label: &str,
@@ -28,10 +29,13 @@ pub fn render_html_opts(
     link_files: bool,
 ) -> String {
     let st = result.stats;
+    let mut details = String::new();
+    let mut remaining = 100;
     let rows: String = result
         .entries
         .iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(index, e)| {
             let letter = e.status.letter();
             let cls = status_class(letter);
             let rel = escape(&e.rel);
@@ -41,23 +45,7 @@ pub fn render_html_opts(
                     escape(&e.rel),
                     escape(e.moved_to.as_deref().unwrap_or(""))
                 ),
-                _ => rel.clone(),
-            };
-            // B3 文件级链接：差异条目链接到同目录下的 <basename>.html 文件报告
-            let desc = if link_files && e.status != FileStatus::Same {
-                let base = e
-                    .rel
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&e.rel);
-                let file_report = format!("{base}.html");
-                format!(
-                    "<a href=\"{}\" title=\"打开文件级报告\">{}</a>",
-                    escape(&file_report),
-                    desc
-                )
-            } else {
-                desc
+                _ => e.paired_right.as_ref().map_or_else(|| rel.clone(), |right| format!("{rel} ⇄ {}", escape(right))),
             };
             let size = match (&e.left, &e.right) {
                 (Some(l), Some(r)) => format!("{} → {}", fmt_size(l.size), fmt_size(r.size)),
@@ -65,13 +53,29 @@ pub fn render_html_opts(
                 (None, Some(r)) => format!("- → {}", fmt_size(r.size)),
                 (None, None) => String::new(),
             };
+            let desc = if link_files && e.status != FileStatus::Same {
+                let anchor = format!("file-{index}");
+                let _ = write!(details, "<section id=\"{anchor}\"><h3>{desc}</h3><p>[{letter}] {size} <a href=\"#summary\">返回摘要</a></p>");
+                let body = if e.status == FileStatus::Moved {
+                    "文件内容相同。".into()
+                } else if remaining == 0 {
+                    "超出文件内容导出数量上限。".into()
+                } else {
+                    remaining -= 1;
+                    file_detail([left_label, right_label], e)
+                };
+                let _ = writeln!(details, "<pre>{}</pre></section>", escape(&body));
+                format!("<a href=\"#{anchor}\">{desc}</a>")
+            } else {
+                desc
+            };
             format!(
                 "<tr><td><span class=\"tag {cls}\">[{letter}]</span></td><td class=\"path\">{desc}</td><td class=\"size\">{size}</td></tr>"
             )
         })
         .collect();
     let summary = format!(
-        "<div class=\"summary\">
+        "<div class=\"summary\" id=\"summary\">
   <div class=\"item\"><span class=\"num\" style=\"color:#3aa35a\">{same}</span><span>相同</span></div>
   <div class=\"item\"><span class=\"num\" style=\"color:#e05555\">{lo}</span><span>仅左侧</span></div>
   <div class=\"item\"><span class=\"num\" style=\"color:#4a7ad0\">{ro}</span><span>仅右侧</span></div>
@@ -85,19 +89,27 @@ pub fn render_html_opts(
         moved = st.moved,
     );
 
+    let left = display_root(left_label);
+    let right = display_root(right_label);
     if let Some(tpl_path) = template {
         // 自定义模板：读取文件并按占位符替换
         if let Ok(tpl) = std::fs::read_to_string(tpl_path) {
-            return tpl
+            let has_details = tpl.contains("{{DETAILS}}");
+            let mut rendered = tpl
                 .replace("{{TITLE}}", "📊 bcr 对比报告")
-                .replace(
-                    "{{SUBTITLE}}",
-                    &format!("{} ↔ {}", escape(left_label), escape(right_label)),
-                )
+                .replace("{{SUBTITLE}}", &format!("{left} ↔ {right}"))
                 .replace("{{SUMMARY}}", &summary)
                 .replace("{{ROWS}}", &rows)
                 .replace("{{GENERATED}}", &escape(generated_at))
                 .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"));
+            if has_details {
+                return rendered.replace("{{DETAILS}}", &details);
+            }
+            if !details.is_empty() {
+                let end = rendered.rfind("</body>").unwrap_or(rendered.len());
+                rendered.insert_str(end, &details);
+            }
+            return rendered;
         }
     }
 
@@ -120,6 +132,7 @@ th {{ background: #fafafa; font-size: 13px; color: #666; }}
 td.path {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }}
 td.path a {{ color: inherit; text-decoration: none; }}
 td.path a:hover {{ text-decoration: underline; }}
+section pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f5f5; padding: 12px; }}
 td.size {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #888; text-align: right; }}
 .tag {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: 700; }}
 .tag.L {{ color: #e05555; }}
@@ -138,16 +151,69 @@ td.size {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12p
 <thead><tr><th>状态</th><th>路径</th><th>大小</th></tr></thead>
 <tbody>{rows}</tbody>
 </table>
+{details}
 <div class="footer">生成于 {generated_at} · bcr {version}</div>
 </body>
 </html>"#,
-        left = escape(left_label),
-        right = escape(right_label),
         summary = summary,
         rows = rows,
         generated_at = escape(generated_at),
         version = env!("CARGO_PKG_VERSION"),
     )
+}
+
+fn display_root(path: &str) -> String {
+    if let Some((scheme, rest)) = path.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(['?', '#']).next().unwrap_or_default();
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        return escape(&format!("{scheme}://{host}/{path}"));
+    }
+    escape(path)
+}
+
+fn file_detail(roots: [&str; 2], entry: &FileEntry) -> String {
+    const MAX_BYTES: u64 = 128 * 1024;
+    let texts = [0, 1].map(|side| {
+        let Some(rel) = entry.side_path(side) else {
+            return Ok(String::new());
+        };
+        if roots[side].contains("://") {
+            return Err("此来源仅导出文件元数据。");
+        }
+        let path = Path::new(roots[side]).join(rel);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| "无法读取文件。")?;
+        if !metadata.is_file() || metadata.len() > MAX_BYTES {
+            return Err("此类型或大小的文件仅导出元数据。");
+        }
+        let file = std::fs::File::open(path).map_err(|_| "无法读取文件。")?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取文件。")?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("此大小的文件仅导出元数据。");
+        }
+        let decoded = crate::encoding::decode(&bytes);
+        if decoded.is_binary {
+            return Err("二进制文件仅导出元数据。");
+        }
+        Ok(decoded.text)
+    });
+    match texts {
+        [Ok(left), Ok(right)] if left != right => similar::TextDiff::configure()
+            .timeout(Duration::from_millis(100))
+            .diff_lines(&left, &right)
+            .unified_diff()
+            .header(
+                entry.side_path(0).unwrap_or("左侧"),
+                entry.side_path(1).unwrap_or("右侧"),
+            )
+            .to_string(),
+        [Ok(_), Ok(_)] => "当前文件没有可显示的文本差异。".into(),
+        [Err(e), _] | [_, Err(e)] => e.into(),
+    }
 }
 
 fn status_class(letter: char) -> &'static str {
@@ -209,6 +275,7 @@ mod tests {
                     left: Some(meta(1234)),
                     right: None,
                     moved_to: None,
+                    paired_right: None,
                     attrs_differ: false,
                 },
                 FileEntry {
@@ -217,6 +284,7 @@ mod tests {
                     left: Some(meta(100)),
                     right: Some(meta(100)),
                     moved_to: Some("new.txt".into()),
+                    paired_right: None,
                     attrs_differ: false,
                 },
             ],
@@ -291,9 +359,12 @@ mod tests {
     #[test]
     fn link_files_anchors_diff_rows() {
         let html = render_html_opts("/a", "/b", &result(), "t", None, true);
-        // 差异条目（LeftOnly/Moved）应有文件级链接
-        assert!(html.contains("<a href=\"only_l.txt.html\""));
-        assert!(html.contains("<a href=\"old.txt.html\""));
+        for (index, entry) in result().entries.iter().enumerate() {
+            if entry.status != FileStatus::Same {
+                assert!(html.contains(&format!("href=\"#file-{index}\"")));
+                assert!(html.contains(&format!("id=\"file-{index}\"")));
+            }
+        }
     }
 
     #[test]
@@ -301,5 +372,38 @@ mod tests {
         let html = render_html_opts("/a", "/b", &result(), "t", None, false);
         assert!(!html.contains(".html\""));
         assert!(html.contains("only_l.txt"));
+    }
+
+    #[test]
+    fn linked_report_embeds_the_paired_files_and_escapes_their_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [left, right] = ["left", "right"].map(|s| tmp.path().join(s));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("before.txt"), "<old>\n").unwrap();
+        std::fs::write(right.join("after.txt"), "<new>\n").unwrap();
+        let result = CompareResult {
+            entries: vec![FileEntry {
+                rel: "before.txt".into(),
+                paired_right: Some("after.txt".into()),
+                status: FileStatus::Differ,
+                left: Some(meta(6)),
+                right: Some(meta(6)),
+                moved_to: None,
+                attrs_differ: false,
+            }],
+            ..Default::default()
+        };
+        let html = render_html_opts(
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+            &result,
+            "t",
+            None,
+            true,
+        );
+        assert!(html.contains("href=\"#file-0\">before.txt ⇄ after.txt"));
+        assert!(html.contains("--- before.txt\n+++ after.txt"));
+        assert!(html.contains("-&lt;old&gt;\n+&lt;new&gt;"));
     }
 }

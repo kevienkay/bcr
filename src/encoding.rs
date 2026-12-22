@@ -355,7 +355,7 @@ fn is_readable_text_char(c: char) -> bool {
 /// RTF 富文本识别与纯文本提取：文件以 `{\\rtf` 开头（可含前导空白）时，
 /// 剥离控制字/分组/转义，返回正文纯文本（按 ansicpg 代码页解码 `\'hh` 字节）。
 /// 非 RTF 返回 None。
-fn extract_rtf_text(data: &[u8]) -> Option<String> {
+pub(crate) fn extract_rtf_text(data: &[u8]) -> Option<String> {
     // 跳过前导空白后必须是 {\rtf
     let start = data.iter().position(|&b| !b.is_ascii_whitespace())?;
     if !data[start..].starts_with(b"{\\rtf") {

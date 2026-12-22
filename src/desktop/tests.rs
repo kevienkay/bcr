@@ -602,8 +602,15 @@ fn archive_member_can_be_reopened_without_extracting() {
         member: ["nested/a.txt".into(), String::new()],
         ..Default::default()
     };
-    let workspace = toml::to_string(&super::Workspace { tabs: vec![s] }).unwrap();
-    let tabs = toml::from_str::<super::Workspace>(&workspace).unwrap().tabs;
+    let workspace = toml::to_string(&super::Workspace {
+        main: vec![s].into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let tabs = toml::from_str::<super::Workspace>(&workspace)
+        .unwrap()
+        .main
+        .tabs;
     assert_eq!(tabs[0].read_bytes(0).unwrap(), "归档中的文本\n".as_bytes());
     assert!(tabs[0].read_bytes(1).unwrap().is_empty());
 }
@@ -615,9 +622,15 @@ fn manual_anchors_force_alignment_without_changing_text() {
         "start\nR\nextra\nanchor!\ntail\n",
     ]
     .map(str::to_owned);
-    let result =
-        engine::compare_aligned([l.clone(), r.clone()], &Default::default(), &[[2, 3]], &[])
-            .unwrap();
+    let result = engine::compare_aligned(
+        [l.clone(), r.clone()],
+        &Default::default(),
+        &[[2, 3]],
+        &[],
+        &Default::default(),
+        [""; 2],
+    )
+    .unwrap();
     assert_eq!(result.text, [l, r]);
     assert!(result
         .pairs
@@ -640,13 +653,44 @@ fn table_primary_key_alignment_uses_row_indices_after_sort() {
         r.to_string_lossy().into_owned(),
     );
     let mut tables = super::formats::TableFiles::load(&spec).unwrap();
-    let (rows, _) = tables.rows(Some("id"));
+    let (rows, _) = tables.rows(Some("id"), &Default::default());
     assert_eq!(rows[1].tag, engine::Tag::Equal);
     assert_eq!(tables.row_indices(1), [Some(0), Some(1)]);
     tables.tables[0].rows.sort();
-    let (rows, _) = tables.rows(Some("id"));
+    let (rows, _) = tables.rows(Some("id"), &Default::default());
     assert_eq!(tables.row_indices(1), [Some(0), Some(0)]);
     assert_eq!(rows[1].tag, engine::Tag::Replace);
+}
+
+#[test]
+fn table_rules_match_reordered_keys_and_apply_numeric_tolerance() {
+    let dir = tempfile::tempdir().unwrap();
+    let [l, r] = ["a.csv", "b.csv"].map(|f| dir.path().join(f));
+    std::fs::write(&l, "id,value,stamp\n1,1.0,old\n2,10.0,old\n").unwrap();
+    std::fs::write(&r, "stamp,amount,key\nnew,12,2\nnew,1.02,1\n").unwrap();
+    let spec = Spec::pair(l.display().to_string(), r.display().to_string());
+    let mut table = super::formats::TableFiles::load(&spec).unwrap();
+    let rules = super::formats::TableRules {
+        mapping: vec![
+            ["id".into(), "key".into()],
+            ["value".into(), "amount".into()],
+        ],
+        ignored: vec!["stamp".into()],
+        tolerance: Some(0.05),
+        ..Default::default()
+    };
+    let (rows, _) = table.rows(Some("id"), &rules);
+    assert_eq!(
+        table.display_columns(),
+        [[Some(0), Some(2)], [Some(1), Some(1)], [Some(2), Some(0)]]
+    );
+    assert_eq!(table.row_indices(1), [Some(0), Some(1)]);
+    assert_eq!(table.row_indices(2), [Some(1), Some(0)]);
+    assert_eq!(rows[0].tag, engine::Tag::Equal);
+    assert_eq!(rows[1].tag, engine::Tag::Equal);
+    assert_eq!(rows[2].tag, engine::Tag::Replace);
+    assert_eq!(table.matching_column(1, 2), Some(0));
+    assert!(table.serialize(1).starts_with("stamp,amount,key\n"));
 }
 
 #[test]
@@ -670,6 +714,197 @@ fn hex_edit_guard_keeps_both_external_changes_and_neighboring_bytes() {
     std::fs::write(&p, b"external").unwrap();
     assert!(write_hex(&mut hex, 0, &p, true).is_err());
     assert_eq!(std::fs::read(p).unwrap(), b"external");
+}
+
+#[gpui_kit::test]
+fn folder_pairing_keeps_both_real_paths_and_can_be_removed(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [left, right] = ["left", "right"].map(|v| root.path().join(v));
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("original.txt"), "left\n").unwrap();
+    std::fs::write(right.join("renamed.txt"), "right\n").unwrap();
+    let (handle, page) = open_spec(
+        cx,
+        Spec::pair(left.display().to_string(), right.display().to_string()),
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("rules", cx);
+        w.click(("row", 0usize), cx);
+        w.click_with_modifiers(
+            ("row", 1usize),
+            gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        w.click("pair-files", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    page.read_with(cx, |p, _| {
+        let session = p.spec.session(false, None).unwrap();
+        assert_eq!(
+            Spec::from_session(session).folder.pairs,
+            [["original.txt", "renamed.txt"]]
+        );
+    });
+    let mut opened = None;
+    cx.update_window(handle.into(), |_, w, cx| {
+        let received = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let capture = received.clone();
+        let subscription = cx.subscribe(&page, move |_, s: &Spec, _| {
+            *capture.borrow_mut() = Some(s.clone())
+        });
+        w.double_click(("row", 0usize), cx);
+        opened = Some((received, subscription));
+    })
+    .unwrap();
+    let (received, _subscription) = opened.unwrap();
+    assert_eq!(
+        received.borrow().as_ref().unwrap().paths(),
+        [
+            left.join("original.txt").to_str().unwrap(),
+            right.join("renamed.txt").to_str().unwrap()
+        ]
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("rules", cx);
+        w.click(("row", 0usize), cx);
+        w.click("unpair-files", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    page.read_with(cx, |p, _| assert!(p.spec.folder.pairs.is_empty()));
+}
+
+#[gpui_kit::test]
+fn hex_content_alignment_keeps_real_offsets_and_copy_history(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["left.bin", "right.bin"].map(|name| dir.path().join(name));
+    let original: Vec<u8> = (0..64).collect();
+    let mut changed = vec![0xff];
+    changed.extend_from_slice(&original[..20]);
+    changed.extend_from_slice(&original[21..]);
+    changed.push(0xfe);
+    std::fs::write(&left, &original).unwrap();
+    std::fs::write(&right, &changed).unwrap();
+    let (handle, page) = open_spec(
+        cx,
+        Spec {
+            kind: super::Kind::Hex,
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+            ..Default::default()
+        },
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("advanced-tools", cx);
+        w.click("hex-align", cx);
+        let p = page.read(cx);
+        let saved = p.spec.clone();
+        let session = saved.session(false, None).unwrap();
+        assert!(Spec::from_session(session).hex_align);
+        w.click("different", cx);
+        w.click(("row", 0usize), cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+        w.press("ctrl-shift-right", cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        let undo = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let redo = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        };
+        assert!(page.read(cx).dirty());
+        w.click("all", cx);
+        w.press(undo, cx);
+        assert!(!page.read(cx).dirty());
+        w.press(redo, cx);
+        w.click(("save", 1usize), cx);
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(right).unwrap(), original);
+}
+
+#[gpui_kit::test]
+fn text_importance_distinguishes_comment_and_code_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["left.rs", "right.rs"].map(|name| dir.path().join(name));
+    let left_text = "let a = 1; // 旧\nlet b = 2; /* old */\nlet url = \"https://a\";\n";
+    let right_text = "let a = 1; // 新\nlet b = 3; /* new */\nlet url = \"https://b\";\n";
+    std::fs::write(&left, left_text).unwrap();
+    std::fs::write(&right, right_text).unwrap();
+    let (handle, page) = open_spec(
+        cx,
+        Spec::pair(left.display().to_string(), right.display().to_string()),
+    );
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("rules", cx);
+        w.click("ignore-comments", cx);
+    })
+    .unwrap();
+    settle(cx, handle);
+    page.read_with(cx, |p, _| {
+        let model = p.model.as_ref().unwrap();
+        assert_eq!(model.changed_rows(0), [1, 2]);
+        assert_eq!(model.unimportant[0], [true, true, false]);
+        assert_eq!(
+            model.highlights[0]
+                .iter()
+                .map(|r| &left_text[r.clone()])
+                .collect::<Vec<_>>(),
+            ["2", "a"]
+        );
+        assert!(!p.dirty());
+        let session = p.spec.session(false, None).unwrap();
+        assert!(Spec::from_session(session).importance.comments);
+    });
+    cx.update_window(handle.into(), |_, w, cx| w.click("hide-unimportant", cx))
+        .unwrap();
+    settle(cx, handle);
+    page.read_with(cx, |p, _| {
+        assert!(p.model.as_ref().unwrap().hide_unimportant)
+    });
+}
+
+#[test]
+fn text_importance_maps_inline_regex_to_original_utf8_ranges() {
+    let spec = Spec {
+        importance: super::importance::Importance {
+            pattern: r"\[编号:\d+\]".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let model = engine::compare_aligned(
+        ["🦀[编号:123]旧\n".into(), "🦀[编号:4]新\n".into()],
+        &spec.opts,
+        &[],
+        &spec.replacements,
+        &spec.importance,
+        spec.paths(),
+    )
+    .unwrap();
+    for (side, expected) in ["旧", "新"].into_iter().enumerate() {
+        let range = model.highlights[side].first().unwrap().clone();
+        assert_eq!(&model.text[side][range], expected);
+        assert!(model.unimportant[side][0]);
+    }
 }
 
 #[gpui_kit::test]
@@ -1428,7 +1663,11 @@ fn startup_workspace_retains_its_rules_and_explicit_paths_take_priority() {
         path.display()
     ))
     .unwrap();
-    let tabs = settings.initial_tabs(&GuiArgs::default()).unwrap();
+    let tabs = settings
+        .initial_workspace(&GuiArgs::default())
+        .unwrap()
+        .main
+        .tabs;
     assert_eq!(tabs[0].kind, Kind::Dir);
     assert_eq!(tabs[0].compare_content, Some(true));
     assert!(!tabs[0].opts.ignore_case);
@@ -1437,7 +1676,7 @@ fn startup_workspace_retains_its_rules_and_explicit_paths_take_priority() {
         right: Some("file2.txt".into()),
         ..Default::default()
     };
-    let tabs = settings.initial_tabs(&args).unwrap();
+    let tabs = settings.initial_workspace(&args).unwrap().main.tabs;
     assert_eq!(tabs[0].kind, Kind::Diff);
     assert!(tabs[0].opts.ignore_case);
     assert!(toml::to_string(&settings)
@@ -1445,9 +1684,156 @@ fn startup_workspace_retains_its_rules_and_explicit_paths_take_priority() {
         .contains("legacy_field = 42"));
     let settings: Settings =
         toml::from_str("startup='dir'\nquick_compare=true\ndetect_moves=true").unwrap();
-    let tabs = settings.initial_tabs(&GuiArgs::default()).unwrap();
+    let tabs = settings
+        .initial_workspace(&GuiArgs::default())
+        .unwrap()
+        .main
+        .tabs;
     assert_eq!(tabs[0].compare_content, Some(false));
     assert_eq!(tabs[0].detect_moves, Some(true));
+}
+
+#[gpui_kit::test]
+fn workspace_roundtrips_window_groups_tab_order_and_active_page(cx: &mut TestAppContext) {
+    use super::{settings::Settings, windows, Desktop, Kind, Workspace, WorkspaceWindow};
+    use gpui_kit::TaskExt;
+
+    let workspace = Workspace {
+        main: WorkspaceWindow {
+            tabs: vec![
+                Spec {
+                    kind: Kind::Dir,
+                    ..Default::default()
+                },
+                Spec {
+                    kind: Kind::Csv,
+                    ..Default::default()
+                },
+            ],
+            active: Some(0),
+            home: false,
+        },
+        windows: vec![WorkspaceWindow {
+            tabs: vec![Spec {
+                kind: Kind::Hex,
+                ..Default::default()
+            }],
+            home: true,
+            ..Default::default()
+        }],
+    };
+    let serialized = toml::to_string_pretty(&workspace).unwrap();
+    let restored = toml::from_str::<Workspace>(&serialized).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(toml::from_str::<Settings>("adjacent_tabs=true").unwrap());
+        windows::open_workspace_window(restored.main, cx).detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+    let [main] = cx.windows().try_into().unwrap();
+    cx.update(|cx| windows::restore_peers(restored.windows, main, cx));
+    cx.run_until_parked();
+    cx.update_window(main, |root, _, cx| {
+        let root = root.downcast::<Root>().unwrap();
+        let desktop = root.read(cx).view().clone().downcast::<Desktop>().unwrap();
+        let main = desktop.read(cx).snapshot(cx);
+        assert_eq!(main.active, Some(0));
+        assert_eq!(
+            main.tabs.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            [Kind::Dir, Kind::Csv]
+        );
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let peers = windows::workspace_peers(main, cx);
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].home);
+        assert_eq!(peers[0].tabs[0].kind, Kind::Hex);
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn finder_file_urls_open_a_pair_of_read_only_documents(cx: &mut TestAppContext) {
+    use super::{file_url_paths, settings::Settings, windows, Desktop};
+    use gpui_kit::TaskExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let urls = ["左 doc.rtf", "右 doc.rtf"]
+        .into_iter()
+        .zip(["Left", "Right"])
+        .map(|(file, text)| {
+            let path = tmp.path().join(file);
+            std::fs::write(&path, format!("{{\\rtf1\\ansi {text}}}")).unwrap();
+            url::Url::from_file_path(path).unwrap().to_string()
+        })
+        .chain(["https://example.invalid/path".into()])
+        .collect::<Vec<_>>();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Settings::default());
+        windows::open_desktop(vec![], cx).detach_and_log_err(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| windows::open_external(file_url_paths(&urls), cx));
+    let [handle] = cx.windows().try_into().unwrap();
+    let handle = handle.downcast::<Root>().unwrap();
+    settle(cx, handle);
+    cx.update_window(handle.into(), |root, _, cx| {
+        let root = root.downcast::<Root>().unwrap();
+        let desktop = root.read(cx).view().clone().downcast::<Desktop>().unwrap();
+        let [page] = desktop.read(cx).tabs.as_slice() else {
+            panic!("expected a comparison tab")
+        };
+        let page = page.read(cx);
+        assert_eq!(page.model.as_ref().unwrap().text, ["Left", "Right"]);
+        assert!(!page.dirty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn custom_shortcuts_bind_unassigned_keys_and_preserve_defaults(cx: &mut TestAppContext) {
+    use super::{settings::Settings, NextDiff, PreviousDiff};
+    use gpui_kit::{KeyBinding, Keystroke};
+    cx.update(|cx| {
+        cx.set_global(
+            toml::from_str::<Settings>(
+                "[shortcuts]\nnext_difference='f9'\nprevious_difference='f7'\nexport_report='a'",
+            )
+            .unwrap(),
+        );
+        cx.bind_keys([KeyBinding::new("f7", NextDiff, None)]);
+        Settings::bind_shortcuts(cx);
+        let bindings = |key| cx.all_bindings_for_input(&[Keystroke::parse(key).unwrap()]);
+        assert!(bindings("f9")
+            .iter()
+            .any(|b| b.action().partial_eq(&NextDiff)));
+        assert!(!bindings("f7")
+            .iter()
+            .any(|b| b.action().partial_eq(&PreviousDiff)));
+        assert!(bindings("a").is_empty());
+    });
+}
+
+#[test]
+fn media_page_reports_tag_changes_when_format_information_matches() {
+    use super::{grid::Data, Kind};
+    let tmp = tempfile::tempdir().unwrap();
+    let [left, right] = ["before", "after"].map(|title| {
+        let path = tmp.path().join(format!("{title}.mp3"));
+        let mut bytes = [0; 128];
+        bytes[..3].copy_from_slice(b"TAG");
+        bytes[3..3 + title.len()].copy_from_slice(title.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    });
+    let spec = Spec::pair(left, right);
+    assert_eq!(spec.kind, Kind::Media);
+    let data = Data::load(&spec).unwrap();
+    assert!(data.rows.iter().any(|row| {
+        row.tag == engine::Tag::Replace && row.cells == ["title     before", "title     after"]
+    }));
 }
 
 #[gpui_kit::test]
@@ -1816,8 +2202,15 @@ fn hex_cut_and_undo_cover_all_selected_rows(cx: &mut TestAppContext) {
 fn compare_replacement_rules_keep_original_text() {
     let original = ["path=/staging\n".into(), "path=/prod\n".into()];
     let rules = [["/staging".into(), "/prod".into()]];
-    let model =
-        engine::compare_aligned(original.clone(), &Default::default(), &[], &rules).unwrap();
+    let model = engine::compare_aligned(
+        original.clone(),
+        &Default::default(),
+        &[],
+        &rules,
+        &Default::default(),
+        [""; 2],
+    )
+    .unwrap();
     assert!(model.changes.is_empty());
     assert_eq!(model.text, original);
     assert_eq!(

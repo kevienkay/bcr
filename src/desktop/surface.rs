@@ -19,6 +19,15 @@ impl LineDecorationProvider for Colors {
         rows.filter_map(|row| {
             let tag = self.model.tags[self.side].get(row)?;
             let color = match (tag, dark) {
+                (Tag::Equal, _)
+                    if !self.model.hide_unimportant && self.model.unimportant[self.side][row] =>
+                {
+                    if dark {
+                        0x273749
+                    } else {
+                        0xe5f0fb
+                    }
+                }
                 (Tag::Equal, _) => return None,
                 (Tag::Delete, false) => 0xffe8e6,
                 (Tag::Insert, false) => 0xe1f3e7,

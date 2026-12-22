@@ -4238,48 +4238,61 @@ pub fn run(args: &GuiArgs) -> i32 {
             )));
         }
     } else {
-        match (&args.left, &args.right) {
-            (Some(l), Some(r)) => {
-                let lp = std::path::Path::new(l);
-                let rp = std::path::Path::new(r);
-                if lp.is_dir() && rp.is_dir() {
-                    app.add_tab(Tab::Dir(DirTab::new(l, r)));
-                } else if let (Some(ls), Some(rs)) =
-                    (crate::vfs::archive_spec(l), crate::vfs::archive_spec(r))
-                {
-                    // BC 语义（设计稿 folder-compare 画板②）：两侧均为压缩包 → 文件夹会话
-                    app.add_tab(Tab::Dir(DirTab::new(&ls, &rs)));
-                } else if crate::imgcmp::is_image_file(l) && crate::imgcmp::is_image_file(r) {
-                    app.add_tab(Tab::Image(ImageTab::new(l, r)));
-                } else if crate::csvcmp::is_csv_file(l) && crate::csvcmp::is_csv_file(r) {
-                    app.add_tab(Tab::Csv(CsvTab::new(l, r)));
-                } else if crate::mediacmp::read_media_info(l).format.is_some()
-                    && crate::mediacmp::read_media_info(r).format.is_some()
-                    && crate::gui::mediatab::is_media_file(l)
-                    && crate::gui::mediatab::is_media_file(r)
-                {
-                    // 与拖拽路径同一套判定：媒体文件对 → 媒体比较
-                    app.add_tab(Tab::Media(MediaTab::new(l, r)));
-                } else {
+        let paths = if args.open.is_empty() {
+            vec![(args.left.as_ref(), args.right.as_ref())]
+        } else {
+            args.open
+                .chunks(2)
+                .map(|pair| (pair.first(), pair.get(1)))
+                .collect()
+        };
+        for (left, right) in paths {
+            match (left, right) {
+                (Some(l), Some(r)) => {
+                    let lp = std::path::Path::new(l);
+                    let rp = std::path::Path::new(r);
+                    if lp.is_dir() && rp.is_dir() {
+                        app.add_tab(Tab::Dir(DirTab::new(l, r)));
+                    } else if let (Some(ls), Some(rs)) =
+                        (crate::vfs::archive_spec(l), crate::vfs::archive_spec(r))
+                    {
+                        // BC 语义（设计稿 folder-compare 画板②）：两侧均为压缩包 → 文件夹会话
+                        app.add_tab(Tab::Dir(DirTab::new(&ls, &rs)));
+                    } else if crate::imgcmp::is_image_file(l) && crate::imgcmp::is_image_file(r) {
+                        app.add_tab(Tab::Image(ImageTab::new(l, r)));
+                    } else if crate::csvcmp::is_csv_file(l) && crate::csvcmp::is_csv_file(r) {
+                        app.add_tab(Tab::Csv(CsvTab::new(l, r)));
+                    } else if crate::mediacmp::read_media_info(l).format.is_some()
+                        && crate::mediacmp::read_media_info(r).format.is_some()
+                        && crate::gui::mediatab::is_media_file(l)
+                        && crate::gui::mediatab::is_media_file(r)
+                    {
+                        // 与拖拽路径同一套判定：媒体文件对 → 媒体比较
+                        app.add_tab(Tab::Media(MediaTab::new(l, r)));
+                    } else {
+                        let mut t = DiffTab::new();
+                        t.show_stats = show_stats;
+                        t.load_pair(l, r, opts.clone());
+                        app.add_tab(Tab::Diff(t));
+                    }
+                }
+                (Some(l), None) if !args.open.is_empty() && std::path::Path::new(l).is_dir() => {
+                    app.add_tab(Tab::Dir(DirTab::new(l, "")));
+                }
+                (Some(l), None) => {
                     let mut t = DiffTab::new();
                     t.show_stats = show_stats;
-                    t.load_pair(l, r, opts);
+                    t.load_left(l, opts.clone());
                     app.add_tab(Tab::Diff(t));
                 }
+                (None, Some(r)) => {
+                    let mut t = DiffTab::new();
+                    t.show_stats = show_stats;
+                    t.load_right(r, opts.clone());
+                    app.add_tab(Tab::Diff(t));
+                }
+                (None, None) => {}
             }
-            (Some(l), None) => {
-                let mut t = DiffTab::new();
-                t.show_stats = show_stats;
-                t.load_left(l, opts);
-                app.add_tab(Tab::Diff(t));
-            }
-            (None, Some(r)) => {
-                let mut t = DiffTab::new();
-                t.show_stats = show_stats;
-                t.load_right(r, opts);
-                app.add_tab(Tab::Diff(t));
-            }
-            (None, None) => {}
         }
     }
 

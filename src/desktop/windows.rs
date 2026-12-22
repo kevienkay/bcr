@@ -10,6 +10,13 @@ pub(super) fn open_desktop(
     specs: Vec<Spec>,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Desktop>)>> {
+    open_workspace_window(specs.into(), cx)
+}
+
+pub(super) fn open_workspace_window(
+    window: WorkspaceWindow,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Desktop>)>> {
     let settings = cx
         .try_global::<settings::Settings>()
         .cloned()
@@ -28,13 +35,40 @@ pub(super) fn open_desktop(
     };
     gpui_kit::open_window(options, cx, move |w, cx| {
         settings.apply_theme(w, cx);
-        let desktop = cx.new(|cx| Desktop::new(specs, w, cx));
+        let desktop = cx.new(|cx| Desktop::new(window, w, cx));
         cx.default_global::<Desktops>()
             .0
             .insert(w.window_handle(), desktop.downgrade());
         cx.activate(true);
         desktop
     })
+}
+
+pub(super) fn workspace_peers(current: AnyWindowHandle, cx: &mut App) -> Vec<WorkspaceWindow> {
+    peers(cx)
+        .into_iter()
+        .filter(|(handle, _)| AnyWindowHandle::from(*handle) != current)
+        .map(|(_, peer)| peer.read(cx).snapshot(cx))
+        .collect()
+}
+
+pub(super) fn restore_peers(windows: Vec<WorkspaceWindow>, current: AnyWindowHandle, cx: &mut App) {
+    if windows.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for window in windows {
+            let task = cx.update(|cx| open_workspace_window(window, cx));
+            if let Err(e) = task.await {
+                error(e);
+            }
+        }
+        if let Some(handle) = current.downcast::<Root>() {
+            let _ = handle.update(cx, |_, w, _| w.activate_window());
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
 }
 
 fn peers(cx: &mut App) -> Vec<(WindowHandle<Root>, Entity<Desktop>)> {
@@ -44,6 +78,29 @@ fn peers(cx: &mut App) -> Vec<(WindowHandle<Root>, Entity<Desktop>)> {
         .iter()
         .filter_map(|(w, desktop)| Some((w.downcast::<Root>()?, desktop.upgrade()?)))
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_external(paths: Vec<String>, cx: &mut App) {
+    let mut specs = file_manager_specs(&paths);
+    for spec in &mut specs {
+        cx.global::<settings::Settings>().apply_defaults(spec);
+    }
+    let windows = peers(cx);
+    if let Some((handle, desktop)) = windows
+        .iter()
+        .find(|(handle, _)| handle.is_active(cx) == Some(true))
+        .or_else(|| windows.first())
+    {
+        let _ = handle.update(cx, |_, w, cx| {
+            desktop.update(cx, |desktop, cx| {
+                desktop.restore_window(specs.into(), w, cx);
+                w.activate_window();
+            });
+        });
+    } else {
+        open_desktop(specs, cx).detach_and_log_err(cx);
+    }
 }
 
 pub(super) fn quit(cx: &mut App) {
