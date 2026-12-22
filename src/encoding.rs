@@ -37,10 +37,10 @@ pub fn check_size(path: &str) -> io::Result<()> {
 }
 
 /// 从 `BCR_MAX_SIZE`（MB）解析上限字节数；未设置返回默认值。
-fn env_max_bytes() -> u64 {
+pub(crate) fn env_max_bytes() -> u64 {
     if let Ok(v) = std::env::var("BCR_MAX_SIZE") {
         if let Ok(mb) = v.trim().parse::<u64>() {
-            return mb * 1024 * 1024;
+            return mb.saturating_mul(1024 * 1024);
         }
     }
     DEFAULT_MAX_TEXT_BYTES

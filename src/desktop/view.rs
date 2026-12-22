@@ -439,7 +439,7 @@ impl Page {
                         "folder-sync",
                         "执行合并",
                         false,
-                        !self.busy && self.grid.data.plan.is_some(),
+                        !self.busy && !self.spec.out.is_empty() && self.grid.data.plan.is_some(),
                         cx,
                     )
                     .on_click(cx.listener(|p, _, w, cx| p.execute_folder_merge(w, cx))),
@@ -623,10 +623,7 @@ impl Page {
                                         )
                                     })
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        if !matches!(
-                                            k,
-                                            Kind::Merge | Kind::FolderMerge | Kind::Patch
-                                        ) {
+                                        if !matches!(k, Kind::Merge | Kind::Patch) {
                                             this.pick_side(side, w, cx)
                                         }
                                     })),
@@ -641,6 +638,31 @@ impl Page {
                                             p.browse_remote(side, w, cx)
                                         })),
                                 )
+                            })
+                            .when(cfg!(windows) && k == Kind::Diff, |d| {
+                                #[cfg(windows)]
+                                let d = d
+                                    .child(
+                                        Button::new(("registry-location", side))
+                                            .small()
+                                            .ghost()
+                                            .label(tr("注册表…"))
+                                            .on_click(cx.listener(move |p, _, w, cx| {
+                                                p.registry_location(side, w, cx)
+                                            })),
+                                    )
+                                    .when(path.starts_with(super::super::registry::SCHEME), |d| {
+                                        d.child(
+                                            Button::new(("registry-edit", side))
+                                                .small()
+                                                .ghost()
+                                                .label(tr("写入值…"))
+                                                .on_click(cx.listener(move |p, _, w, cx| {
+                                                    p.registry_edit(side, w, cx)
+                                                })),
+                                        )
+                                    });
+                                d
                             })
                             .when(
                                 self.editable()
@@ -1515,6 +1537,58 @@ impl Render for Page {
                     .on_action(cx.listener(|p, _: &ToggleSyntax, w, cx| p.text_operation(9, w, cx)))
             })
             .child(self.toolbar(cx))
+            .when(self.spec.kind == Kind::FolderMerge, |d| {
+                let base = if self.spec.base.is_empty() {
+                    tr("添加共同祖先…").to_owned()
+                } else {
+                    format!("{} · {}", tr("共同祖先"), self.spec.base)
+                };
+                let output = if self.spec.out.is_empty() {
+                    tr("选择输出目录…").to_owned()
+                } else {
+                    format!("{} · {}", tr("输出目录"), self.spec.out)
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .child(
+                            Button::new("folder-merge-base")
+                                .small()
+                                .label(base)
+                                .disabled(self.busy || self.picking)
+                                .on_click(cx.listener(|p, _, w, cx| {
+                                    p.pick_folder_merge_path(false, w, cx)
+                                })),
+                        )
+                        .when(!self.spec.base.is_empty(), |d| {
+                            d.child(
+                                Button::new("folder-merge-remove-base")
+                                    .small()
+                                    .ghost()
+                                    .label(tr("移除共同祖先"))
+                                    .disabled(self.busy || self.picking)
+                                    .on_click(cx.listener(|p, _, w, cx| {
+                                        p.spec.base.clear();
+                                        p.reload(w, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("folder-merge-output")
+                                .small()
+                                .label(output)
+                                .disabled(self.busy || self.picking)
+                                .on_click(
+                                    cx.listener(|p, _, w, cx| {
+                                        p.pick_folder_merge_path(true, w, cx)
+                                    }),
+                                ),
+                        ),
+                )
+            })
             .when(self.rules_open, |d| d.child(self.rules_bar(cx)))
             .when(
                 self.operations

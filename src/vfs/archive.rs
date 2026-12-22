@@ -350,6 +350,7 @@ impl Vfs for ArchiveVfs {
                     mtime: *mtime,
                     mode: None,
                     symlink: None,
+                    attributes: Default::default(),
                 },
             );
         }

@@ -205,6 +205,7 @@ impl Vfs for ZipVfs {
                     mtime: mtime.unwrap_or(UNIX_EPOCH),
                     mode: None,
                     symlink: None,
+                    attributes: Default::default(),
                 },
             );
         }

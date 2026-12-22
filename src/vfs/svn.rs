@@ -221,6 +221,7 @@ impl SvnVfs {
             mtime: SystemTime::UNIX_EPOCH, // SVN 无本地 mtime 语义
             mode: None,
             symlink: None,
+            attributes: Default::default(),
         })
     }
 }

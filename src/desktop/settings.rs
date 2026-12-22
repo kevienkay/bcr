@@ -4,6 +4,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
     radio::Radio,
 };
 use std::{collections::BTreeMap, path::PathBuf};
@@ -38,10 +39,42 @@ pub struct Settings {
     ignore_crlf: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) remote_profiles: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) file_formats: BTreeMap<String, file_formats::FileFormat>,
     #[serde(flatten)]
     other: BTreeMap<String, toml::Value>,
 }
 impl Global for Settings {}
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("next_difference", "下一差异"),
+    ("previous_difference", "上一差异"),
+    ("find", "查找"),
+    ("find_next", "查找下一项"),
+    ("find_previous", "查找上一项"),
+    ("go_to_line", "转到行…"),
+    ("copy_left", "复制到左侧"),
+    ("copy_right", "复制到右侧"),
+    ("session_rules", "会话设置"),
+    ("swap_sides", "交换两侧"),
+    ("refresh", "重新比较"),
+    ("open_files", "打开文件…"),
+    ("save_file", "保存文件"),
+    ("save_as", "另存为…"),
+    ("save_session", "保存会话"),
+    ("export_report", "导出报告…"),
+    ("new_tab", "新建标签页"),
+    ("close_tab", "关闭标签页"),
+    ("next_tab", "选择下一个标签页"),
+    ("previous_tab", "选择上一个标签页"),
+    ("new_window", "新建窗口"),
+    ("move_tab", "移动标签页到新窗口"),
+    ("merge_windows", "合并所有窗口"),
+    ("open_workspace", "打开工作空间…"),
+    ("save_workspace", "保存工作空间…"),
+];
 
 impl Settings {
     fn path() -> PathBuf {
@@ -57,8 +90,14 @@ impl Settings {
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default()
     }
-    fn save(&self) -> anyhow::Result<()> {
-        Ok(std::fs::write(Self::path(), toml::to_string_pretty(self)?)?)
+    pub(super) fn save(&self) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        let path = Self::path();
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        file.persist(path)?;
+        Ok(())
     }
     pub fn set_startup_options(&self) {
         if let Some(lang) = Lang::parse(&self.lang) {
@@ -75,6 +114,7 @@ impl Settings {
         }
     }
     pub fn apply_defaults(&self, s: &mut Spec) {
+        self.apply_file_viewer(s);
         if matches!(s.kind, Kind::Dir | Kind::Sync) {
             s.compare_content.get_or_insert(!self.quick_compare);
             s.detect_moves.get_or_insert(self.detect_moves);
@@ -83,6 +123,26 @@ impl Settings {
         s.opts.ignore_trailing |= self.ignore_trailing;
         s.opts.ignore_case |= self.ignore_case;
         s.opts.ignore_crlf |= self.ignore_crlf;
+    }
+
+    pub(super) fn apply_file_viewer(&self, s: &mut Spec) {
+        if !matches!(
+            s.kind,
+            Kind::Diff | Kind::Csv | Kind::Hex | Kind::Image | Kind::Media
+        ) {
+            return;
+        }
+        let [left, right] = s.paths().map(|path| {
+            file_formats::matching(&self.file_formats, path).and_then(|rule| {
+                rule.kind()
+                    .or_else(|| (!rule.converter.is_empty()).then_some(Kind::Diff))
+            })
+        });
+        match (left, right) {
+            (Some(a), Some(b)) if a == b => s.kind = a,
+            (Some(kind), None) | (None, Some(kind)) => s.kind = kind,
+            _ => {}
+        }
     }
     const STARTUP_TYPES: [Option<Kind>; 7] = [
         None,
@@ -129,19 +189,40 @@ impl Settings {
     pub(super) fn bind_shortcuts(cx: &mut App) {
         let shortcuts = cx.global::<Settings>().shortcuts.clone();
         for (name, chord) in shortcuts {
-            if let Err(e) = Self::bind_shortcut(&name, chord.trim(), cx) {
-                eprintln!("bcr: {name} · {e}");
+            match Self::shortcut_binding(&name, chord.trim(), cx) {
+                Ok(binding) => cx.bind_keys([binding]),
+                Err(error) => eprintln!("bcr: {name} · {error}"),
             }
         }
     }
 
-    fn bind_shortcut(name: &str, chord: &str, cx: &mut App) -> anyhow::Result<()> {
+    fn shortcut_binding(name: &str, chord: &str, cx: &App) -> anyhow::Result<KeyBinding> {
         let action: Box<dyn Action> = match name {
             "next_difference" => Box::new(NextDiff),
             "previous_difference" => Box::new(PreviousDiff),
             "export_report" => Box::new(ExportReport),
             "open_workspace" => Box::new(OpenWorkspace),
             "save_workspace" => Box::new(SaveWorkspace),
+            "find" => Box::new(FindInPage),
+            "find_next" => Box::new(FindNext),
+            "find_previous" => Box::new(FindPrevious),
+            "go_to_line" => Box::new(GoToLine),
+            "copy_left" => Box::new(CopyLeft),
+            "copy_right" => Box::new(CopyRight),
+            "session_rules" => Box::new(SessionRules),
+            "swap_sides" => Box::new(SwapSides),
+            "refresh" => Box::new(RefreshView),
+            "open_files" => Box::new(OpenFiles),
+            "save_file" => Box::new(SaveFile),
+            "save_as" => Box::new(SaveAs),
+            "save_session" => Box::new(SaveSession),
+            "new_tab" => Box::new(NewTab),
+            "close_tab" => Box::new(CloseTab),
+            "next_tab" => Box::new(NextTab),
+            "previous_tab" => Box::new(PreviousTab),
+            "new_window" => Box::new(NewWindow),
+            "move_tab" => Box::new(MoveTab),
+            "merge_windows" => Box::new(MergeWindows),
             _ => anyhow::bail!("未知的快捷键命令"),
         };
         anyhow::ensure!(chord.split_whitespace().count() == 1, "请输入一个组合键");
@@ -159,8 +240,7 @@ impl Settings {
             cx.all_bindings_for_input(&[key]).is_empty(),
             "组合键已使用 · {chord}"
         );
-        cx.bind_keys([KeyBinding::load(chord, action, None, false, None, cx)?]);
-        Ok(())
+        Ok(KeyBinding::load(chord, action, None, false, None, cx)?)
     }
 
     pub fn dimensions(&self) -> Size<Pixels> {
@@ -390,21 +470,25 @@ enum Category {
     Editor,
     Navigation,
     Rules,
+    FileFormats,
     Files,
+    Shortcuts,
     Config,
 }
 
 type Toggle = (&'static str, fn(&mut Settings) -> &mut bool, bool);
 
 impl Category {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Startup,
         Self::Tabs,
         Self::Appearance,
         Self::Editor,
         Self::Navigation,
         Self::Rules,
+        Self::FileFormats,
         Self::Files,
+        Self::Shortcuts,
         Self::Config,
     ];
 
@@ -416,7 +500,9 @@ impl Category {
             Self::Editor => ("文本编辑", "file-pen-line", 0x3986d8),
             Self::Navigation => ("下一差异", "circle-arrow-down", 0x3888ce),
             Self::Rules => ("比较规则", "list-filter", 0x318e79),
+            Self::FileFormats => ("文件格式", "file-code", 0x318e79),
             Self::Files => ("文件操作", "folder-open", 0xc3852f),
+            Self::Shortcuts => ("快捷键", "keyboard", 0x7762b5),
             Self::Config => ("配置管理", "settings", 0x808797),
         }
     }
@@ -476,6 +562,7 @@ impl Category {
             Self::Appearance => &["主题", "语言", "浅色", "深色", "跟随系统"],
             Self::Navigation => &["上下文", "上下文行数"],
             Self::Rules => &["文本比较", "文件夹比较", "新会话的比较规则"],
+            Self::FileFormats => &["匹配文件名", "语法", "查看器", "对齐", "外部转换"],
             Self::Files => &[
                 "编码",
                 "大小上限",
@@ -503,6 +590,9 @@ impl Category {
 
 struct Panel {
     search: Entity<InputState>,
+    shortcut: Entity<InputState>,
+    shortcut_command: (&'static str, &'static str),
+    format_fields: [Entity<InputState>; 5],
     focus: FocusHandle,
     category: Category,
     lang: Lang,
@@ -513,6 +603,26 @@ struct Panel {
 impl Panel {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(w, cx).placeholder(tr("搜索")));
+        let shortcut = cx.new(|cx| {
+            let mut state = InputState::new(w, cx).placeholder("f9 / ctrl-alt-g");
+            if let Some(chord) = cx
+                .global::<Settings>()
+                .shortcuts
+                .get(SHORTCUTS[0].0)
+                .cloned()
+            {
+                state.set_value(chord, w, cx);
+            }
+            state
+        });
+        let format_fields = [
+            "*.log",
+            "text / table / hex / picture / media",
+            "rs / py / html",
+            "^section ",
+            "/path/to/converter",
+        ]
+        .map(|hint| cx.new(|cx| InputState::new(w, cx).placeholder(hint)));
         search.update(cx, |s, cx| s.focus(w, cx));
         cx.observe_window_activation(w, |_, _, cx| cx.notify())
             .detach();
@@ -528,6 +638,9 @@ impl Panel {
         .detach();
         Self {
             search,
+            shortcut,
+            shortcut_command: SHORTCUTS[0],
+            format_fields,
             focus: cx.focus_handle(),
             category: cx.default_global::<PanelState>().last,
             lang: crate::i18n::current(),
@@ -835,8 +948,208 @@ impl Panel {
                     )
                     .child(self.message.clone())
             }
+            Category::Shortcuts => {
+                let panel = cx.entity().downgrade();
+                body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("shortcut-command")
+                                .label(tr(self.shortcut_command.1))
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for &(command, label) in SHORTCUTS {
+                                        let panel = panel.clone();
+                                        menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                            move |_, w, cx| {
+                                                let value = cx
+                                                    .global::<Settings>()
+                                                    .shortcuts
+                                                    .get(command)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                let _ = panel.update(cx, |p, cx| {
+                                                    p.shortcut_command = (command, label);
+                                                    p.shortcut.update(cx, |field, cx| {
+                                                        field.set_value(value, w, cx)
+                                                    });
+                                                    p.message.clear();
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu
+                                }),
+                        )
+                        .child(div().flex_1().child(Input::new(&self.shortcut).small()))
+                        .child(
+                            Button::new("save-shortcut")
+                                .label(tr("保存"))
+                                .small()
+                                .on_click(cx.listener(|p, _, _, cx| p.save_shortcut(cx))),
+                        )
+                        .child(
+                            Button::new("remove-shortcut")
+                                .label(tr("恢复默认"))
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|p, _, w, cx| {
+                                    p.shortcut
+                                        .update(cx, |field, cx| field.set_value("", w, cx));
+                                    p.save_shortcut(cx);
+                                })),
+                        ),
+                )
+                .child(self.message.clone())
+            }
+            Category::FileFormats => {
+                let formats = settings.file_formats.clone();
+                let panel = cx.entity().downgrade();
+                body.child(
+                    Button::new("saved-file-formats")
+                        .small()
+                        .label(tr("已保存的格式"))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (mask, format) in &formats {
+                                let (mask, format, panel) =
+                                    (mask.clone(), format.clone(), panel.clone());
+                                menu = menu.item(PopupMenuItem::new(mask.clone()).on_click(
+                                    move |_, w, cx| {
+                                        let _ = panel.update(cx, |p, cx| {
+                                            let values = [
+                                                &mask,
+                                                &format.viewer,
+                                                &format.syntax,
+                                                &format.anchor,
+                                                &format.converter,
+                                            ];
+                                            for (field, value) in p.format_fields.iter().zip(values)
+                                            {
+                                                field.update(cx, |input, cx| {
+                                                    input.set_value(value, w, cx)
+                                                });
+                                            }
+                                            p.message.clear();
+                                            cx.notify();
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                )
+                .children(
+                    [
+                        "匹配文件名",
+                        "查看器",
+                        "语法扩展名",
+                        "优先对齐行（正则）",
+                        "外部转换程序（文本输出）",
+                    ]
+                    .into_iter()
+                    .zip(&self.format_fields)
+                    .map(|(label, field)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(tr(label))
+                            .child(Input::new(field).small())
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("save-file-format")
+                                .label(tr("保存"))
+                                .small()
+                                .on_click(cx.listener(|p, _, _, cx| p.save_format(false, cx))),
+                        )
+                        .child(
+                            Button::new("remove-file-format")
+                                .label(tr("删除"))
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|p, _, _, cx| p.save_format(true, cx))),
+                        ),
+                )
+                .child(self.message.clone())
+            }
             _ => body,
         }
+    }
+
+    fn save_format(&mut self, remove: bool, cx: &mut Context<Self>) {
+        let [mask, viewer, syntax, anchor, converter] = self
+            .format_fields
+            .each_ref()
+            .map(|field| field.read(cx).value().trim().to_owned());
+        let mut settings = cx.global::<Settings>().clone();
+        let result = (|| -> anyhow::Result<()> {
+            if remove {
+                anyhow::ensure!(
+                    settings.file_formats.remove(&mask).is_some(),
+                    "没有此文件格式"
+                );
+            } else {
+                let format = file_formats::FileFormat {
+                    viewer,
+                    syntax,
+                    anchor,
+                    converter,
+                };
+                format.validate(&mask)?;
+                settings.file_formats.insert(mask, format);
+            }
+            settings.save()?;
+            cx.set_global(settings);
+            Ok(())
+        })();
+        self.message =
+            result.map_or_else(|error| error.to_string(), |()| tr("已更新文件格式").into());
+        cx.notify();
+    }
+
+    fn save_shortcut(&mut self, cx: &mut Context<Self>) {
+        let chord = self.shortcut.read(cx).value();
+        let chord = chord.trim();
+        let command = self.shortcut_command.0;
+        let mut settings = cx.global::<Settings>().clone();
+        let result = (|| -> anyhow::Result<()> {
+            if chord.is_empty() {
+                settings.shortcuts.remove(command);
+            } else if settings
+                .shortcuts
+                .get(command)
+                .is_none_or(|current| current != chord)
+            {
+                Settings::shortcut_binding(command, chord, cx)?;
+                let key = Keystroke::parse_with_os(chord, cx.platform_info().os)?;
+                anyhow::ensure!(
+                    !settings
+                        .shortcuts
+                        .values()
+                        .any(
+                            |current| Keystroke::parse_with_os(current, cx.platform_info().os)
+                                .is_ok_and(|current| current == key)
+                        ),
+                    "组合键已使用 · {chord}"
+                );
+                settings.shortcuts.insert(command.into(), chord.into());
+            }
+            settings.save()?;
+            cx.set_global(settings);
+            Ok(())
+        })();
+        self.message = result.map_or_else(
+            |error| error.to_string(),
+            |()| tr("已保存，重启后生效").into(),
+        );
+        cx.notify();
     }
 
     fn choose_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) {

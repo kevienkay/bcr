@@ -48,7 +48,7 @@ pub struct CompareArgs {
     #[arg(long)]
     pub follow_symlinks: bool,
 
-    /// 比较文件属性（Unix 权限位/符号链接目标；默认仅比较大小+时间+内容）
+    /// 比较文件属性（Unix 权限及所有者、组，Windows 属性，符号链接目标）
     #[arg(long)]
     pub compare_attrs: bool,
 
@@ -95,6 +95,14 @@ pub struct CompareArgs {
     /// HTML 报告为差异条目生成文件级报告链接（B3，--html 时生效）
     #[arg(long = "report-link-files")]
     pub report_link_files: bool,
+
+    /// HTML 报告附带文本差异的文件数，0 表示全部
+    #[arg(long = "report-detail-files")]
+    pub report_detail_files: Option<usize>,
+
+    /// HTML 报告读取每侧文本的上限（KiB）
+    #[arg(long = "report-detail-kib")]
+    pub report_detail_kib: Option<u64>,
 
     /// 报告排序：path（默认，按路径）| status（按状态字母序）| size（按差异大小降序）
     #[arg(long = "report-sort", default_value = "path", value_parser = ["path", "status", "size"])]
@@ -188,7 +196,7 @@ pub struct FileEntry {
     pub moved_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_right: Option<String>,
-    /// 内容一致但属性不同（权限/符号链接，仅 --compare-attrs 时可能为 true）
+    /// 属性不同（仅 --compare-attrs 时可能为 true）
     pub attrs_differ: bool,
 }
 
@@ -358,9 +366,14 @@ pub(crate) fn compare_vfs_with_cache(
     let left_map = left.scan(filter)?;
     let right_map = right.scan(filter)?;
     filter.folder.validate()?;
+    let metadata_only = left.metadata_only() || right.metadata_only();
+    let compare_content = compare_content && !metadata_only;
+    let compare_version = compare_version && !metadata_only;
+    let enable_moves = enable_moves && !metadata_only;
 
     // 快照缓存：仅本地目录启用（远程/压缩包每次全量扫描）
-    let cache_key = if !filter.folder.active()
+    let cache_key = if !compare_attrs
+        && !filter.folder.active()
         && !crate::vfs::is_remote(&left.describe())
         && !crate::vfs::is_remote(&right.describe())
     {
@@ -419,6 +432,9 @@ pub(crate) fn compare_vfs_with_cache(
     };
 
     let mut result = CompareResult::default();
+    if metadata_only {
+        result.warnings.push("目录快照仅比较元数据".into());
+    }
     for (l_rel, r_rel) in alignment {
         match (l_rel, r_rel) {
             (Some(l_rel), Some(r_rel)) => {
@@ -834,13 +850,17 @@ pub fn run(args: &CompareArgs) -> i32 {
 
     if let Some(html_path) = &args.html {
         let now = crate::i18n::fmt(Key::ReportGeneratedAt, &[]);
-        let html = crate::htmlreport::render_html_opts(
+        let mut limits = crate::htmlreport::DetailLimits::default();
+        limits.files = args.report_detail_files.unwrap_or(limits.files);
+        limits.kib = args.report_detail_kib.unwrap_or(limits.kib);
+        let html = crate::htmlreport::render_html_details(
             &args.left,
             &args.right,
             &result,
             &now,
             args.report_template.as_deref(),
             args.report_link_files,
+            limits,
         );
         if let Err(e) = std::fs::write(html_path, html) {
             eprintln!(
@@ -927,7 +947,7 @@ pub fn run(args: &CompareArgs) -> i32 {
 }
 
 /// A10：把文本内容送到系统打印机（macOS/Linux: lp 优先、lpr 回退；Windows: PowerShell Out-Printer）
-fn print_text(text: &str) -> io::Result<()> {
+pub(crate) fn print_text(text: &str) -> io::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     #[cfg(windows)]
@@ -987,15 +1007,20 @@ fn version_equal_vfs(left: &dyn Vfs, right: &dyn Vfs, rel: &str) -> io::Result<O
     }
 }
 
-/// 属性差异判定：权限位（仅 Unix 有）或符号链接目标不同即视为属性差异。
-/// 任一侧缺失属性信息（后端不支持）视为相同，避免远程/压缩包误报。
+/// Compare platform attributes when both backends report them.
 fn attrs_diff(l: &FileMeta, r: &FileMeta) -> bool {
     let mode_diff = match (l.mode, r.mode) {
         (Some(a), Some(b)) => a != b,
         _ => false,
     };
     let link_diff = l.symlink != r.symlink;
-    mode_diff || link_diff
+    let differing =
+        |left: Option<u32>, right: Option<u32>| left.zip(right).is_some_and(|(a, b)| a != b);
+    mode_diff
+        || link_diff
+        || differing(l.attributes.owner, r.attributes.owner)
+        || differing(l.attributes.group, r.attributes.group)
+        || differing(l.attributes.windows, r.attributes.windows)
 }
 
 fn emit(status: char, rel: &str, color: bool) {
@@ -1034,6 +1059,8 @@ mod tests {
             print: false,
             report_template: None,
             report_link_files: false,
+            report_detail_files: None,
+            report_detail_kib: None,
             json: false,
             summary: false,
             html: None,
@@ -1476,6 +1503,7 @@ mod tests {
                 mtime: std::time::UNIX_EPOCH,
                 mode: None,
                 symlink: None,
+                attributes: Default::default(),
             },
         );
         l.insert(
@@ -1485,6 +1513,7 @@ mod tests {
                 mtime: std::time::UNIX_EPOCH,
                 mode: None,
                 symlink: None,
+                attributes: Default::default(),
             },
         );
         r.insert(
@@ -1494,6 +1523,7 @@ mod tests {
                 mtime: std::time::UNIX_EPOCH,
                 mode: None,
                 symlink: None,
+                attributes: Default::default(),
             },
         );
         r.insert(
@@ -1503,6 +1533,7 @@ mod tests {
                 mtime: std::time::UNIX_EPOCH,
                 mode: None,
                 symlink: None,
+                attributes: Default::default(),
             },
         );
         let pairs = align_by_basename(&l, &r);

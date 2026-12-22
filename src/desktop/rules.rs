@@ -22,6 +22,8 @@ impl Page {
             self.pattern_flags = [
                 self.spec.compare_content.unwrap_or(true),
                 self.spec.detect_moves.unwrap_or(false),
+                self.spec.dir_text_rules,
+                self.spec.dir_attributes,
             ];
             for (field, values) in self
                 .patterns
@@ -44,7 +46,28 @@ impl Page {
                 .join("; ");
             for (field, value) in self.folder_fields.iter().zip(
                 std::iter::once(mapping)
-                    .chain(numbers.map(|n| n.map_or_else(String::new, |n| n.to_string()))),
+                    .chain(numbers.map(|n| n.map_or_else(String::new, |n| n.to_string())))
+                    .chain(std::iter::once(
+                        folder
+                            .names
+                            .iter()
+                            .map(|[l, r]| format!("{l}={r}"))
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ))
+                    .chain(
+                        [folder.owner, folder.group]
+                            .map(|n| n.map_or_else(String::new, |n| n.to_string())),
+                    )
+                    .chain([
+                        folder
+                            .links
+                            .map_or("", |links| if links { "link" } else { "file" })
+                            .to_owned(),
+                        folder
+                            .windows_mask
+                            .map_or_else(String::new, |mask| format!("0x{mask:x}")),
+                    ]),
             ) {
                 field.update(cx, |s, cx| s.set_value(value, w, cx));
             }
@@ -110,6 +133,33 @@ impl Page {
                 folder.min_size = num(1)?;
                 folder.max_size = num(2)?;
                 folder.modified_days = num(3)?.map(u32::try_from).transpose()?;
+                folder.names = fields[4]
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|rule| !rule.is_empty())
+                    .map(|rule| {
+                        let (left, right) = rule
+                            .split_once('=')
+                            .ok_or_else(|| anyhow::anyhow!("文件名映射格式为 Apples*=Bananas*"))?;
+                        Ok([left, right].map(|name| name.trim().to_owned()))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                folder.owner = num(5)?.map(u32::try_from).transpose()?;
+                folder.group = num(6)?.map(u32::try_from).transpose()?;
+                folder.links = match fields[7].trim() {
+                    "" => None,
+                    "file" => Some(false),
+                    "link" => Some(true),
+                    _ => anyhow::bail!("文件类型请输入 file 或 link"),
+                };
+                let mask = fields[8].trim();
+                folder.windows_mask = if let Some(hex) = mask.strip_prefix("0x") {
+                    Some(u32::from_str_radix(hex, 16)?)
+                } else {
+                    (!mask.is_empty())
+                        .then(|| mask.parse::<u32>())
+                        .transpose()?
+                };
                 folder.validate()?;
             }
             Ok(folder)
@@ -122,12 +172,23 @@ impl Page {
                 return;
             }
         };
+        if self.spec.kind == Kind::Dir && self.pattern_flags[2] {
+            let pattern = self.importance_pattern.read(cx).value();
+            if let Err(error) = regex::Regex::new(&pattern) {
+                self.status = format!("{} · {error}", tr("无效的正则表达式"));
+                cx.notify();
+                return;
+            }
+            self.spec.importance.pattern = pattern.to_string();
+        }
         self.spec.includes = includes;
         self.spec.excludes = excludes;
         self.spec.compare_content = Some(self.pattern_flags[0]);
         self.spec.folder = folder;
         if self.spec.kind == Kind::Dir {
             self.spec.detect_moves = Some(self.pattern_flags[1]);
+            self.spec.dir_text_rules = self.pattern_flags[2];
+            self.spec.dir_attributes = self.pattern_flags[3];
         }
         self.reload(w, cx);
     }
@@ -222,6 +283,8 @@ impl Page {
             let mut flags = vec![("比较内容", self.pattern_flags[0])];
             if self.spec.kind == Kind::Dir {
                 flags.push(("检测移动和重命名", self.pattern_flags[1]));
+                flags.push(("按文本规则比较", self.pattern_flags[2]));
+                flags.push(("比较文件属性", self.pattern_flags[3]));
             }
             flags
         };
@@ -338,21 +401,71 @@ impl Page {
             if matches!(self.spec.kind, Kind::Dir | Kind::Sync) {
                 bar = bar.child(
                     div().flex().flex_wrap().gap_2().items_center().children(
-                        ["扩展名映射", "最小大小", "最大大小", "最近修改"]
-                            .into_iter()
-                            .zip(&self.folder_fields)
-                            .enumerate()
-                            .map(|(index, (label, field))| {
-                                div().flex().gap_1().items_center().child(tr(label)).child(
-                                    div()
-                                        .w(px(if index == 0 { 170. } else { 74. }))
-                                        .child(Input::new(field).small().cleanable(true)),
-                                )
-                            }),
+                        [
+                            "扩展名映射",
+                            "最小大小",
+                            "最大大小",
+                            "最近修改",
+                            "文件名映射",
+                            "所有者",
+                            "组",
+                            "文件类型",
+                            "Windows 属性",
+                        ]
+                        .into_iter()
+                        .zip(&self.folder_fields)
+                        .enumerate()
+                        .map(|(index, (label, field))| {
+                            div().flex().gap_1().items_center().child(tr(label)).child(
+                                div()
+                                    .w(px(if matches!(index, 0 | 4) { 170. } else { 74. }))
+                                    .child(Input::new(field).small().cleanable(true)),
+                            )
+                        }),
                     ),
                 );
             }
             if self.spec.kind == Kind::Dir {
+                if self.pattern_flags[2] {
+                    bar = bar.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .children(
+                                [
+                                    ("忽略空白", opts.ignore_whitespace),
+                                    ("忽略行尾空白", opts.ignore_trailing),
+                                    ("忽略大小写", opts.ignore_case),
+                                    ("忽略 CRLF 差异", opts.ignore_crlf),
+                                    ("忽略注释", self.spec.importance.comments),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (label, value))| {
+                                    Checkbox::new(("directory-text-rule", index))
+                                        .small()
+                                        .label(tr(label))
+                                        .checked(value)
+                                        .on_change(cx.listener(move |p, &value, _, cx| {
+                                            match index {
+                                                0 => p.spec.opts.ignore_whitespace = value,
+                                                1 => p.spec.opts.ignore_trailing = value,
+                                                2 => p.spec.opts.ignore_case = value,
+                                                3 => p.spec.opts.ignore_crlf = value,
+                                                _ => p.spec.importance.comments = value,
+                                            }
+                                            cx.notify();
+                                        }))
+                                }),
+                            )
+                            .child(tr("不重要内容（行内正则）"))
+                            .child(div().w(px(220.)).child(
+                                Input::new(&self.importance_pattern).small().cleanable(true),
+                            )),
+                    );
+                }
                 bar = bar.child(
                     div()
                         .flex()
@@ -453,7 +566,7 @@ mod tests {
                 assert_eq!(p.spec.includes, ["*.txt"]);
                 p.patterns[0].update(cx, |s, cx| s.set_value("*.{rs,toml}, *.[ch]", w, cx));
                 p.patterns[1].update(cx, |s, cx| s.set_value("target/**", w, cx));
-                p.pattern_flags = [false, true];
+                p.pattern_flags = [false, true, false, false];
                 p.apply_patterns(w, cx);
                 assert!(!p.rules_open);
                 assert_eq!(p.spec.includes, ["*.{rs,toml}", "*.[ch]"]);

@@ -84,6 +84,9 @@ enum Commands {
     /// 对比两个目录树（快速元数据比较或深度内容比较）
     Compare(compare::CompareArgs),
 
+    /// 保存目录元数据快照
+    Snapshot(vfs::snapshot::SnapshotArgs),
+
     /// 三路文件夹对比（BASE + LEFT + RIGHT）
     Compare3(compare3::Compare3Args),
 
@@ -215,6 +218,7 @@ fn main() {
         Commands::Mp3tag(args) => mp3tag::run(&args),
         Commands::Media(args) => mediacmp::run(&args),
         Commands::Compare(args) => compare::run(&args),
+        Commands::Snapshot(args) => vfs::snapshot::run(&args),
         Commands::Compare3(args) => compare3::run(&args),
         Commands::Csv(args) => csvcmp::run(&args),
         Commands::Merge(args) => merge::run(&args),
@@ -222,7 +226,19 @@ fn main() {
         Commands::Sync(args) => sync::run(&args),
         Commands::Session(args) => session::run(&args),
         Commands::Profile(args) => profile::run(&args),
-        Commands::Gui(args) => gui::run(&args),
+        Commands::Gui(mut args) => match args.resolve_shell_selection() {
+            Ok(true) => 0,
+            Ok(false) => gui::run(&args),
+            Err(error) => {
+                eprintln!("bcr: {error}");
+                #[cfg(windows)]
+                rfd::MessageDialog::new()
+                    .set_title("bcr")
+                    .set_description(error.to_string())
+                    .show();
+                2
+            }
+        },
         Commands::Task(args) => task::run(&args),
     };
     std::process::exit(code);

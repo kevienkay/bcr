@@ -1,37 +1,151 @@
 use super::*;
+use crate::vfs::cloud_auth::{Authorization, Provider};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     dialog::DialogButtonProps,
+    menu::{DropdownMenu, PopupMenuItem},
     Disableable, WindowExt,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 struct RemoteBrowser {
     address: Entity<InputState>,
+    profile_name: Entity<InputState>,
     listed: Option<String>,
     dirs: Vec<String>,
     status: String,
     loading: bool,
+    authorization: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for RemoteBrowser {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.authorization {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Page {
+    #[cfg(windows)]
+    pub(super) fn registry_location(
+        &mut self,
+        side: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.dirty() {
+            return;
+        }
+        let current = self.spec.paths()[side];
+        let entry = cx.new(|cx| {
+            let mut field = InputState::new(w, cx).placeholder("registry://HKCU/Software/…");
+            if current.starts_with(super::super::registry::SCHEME) {
+                field.set_value(current, w, cx);
+            }
+            field
+        });
+        let page = cx.entity().downgrade();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let (entry, page) = (entry.clone(), page.clone());
+            dialog
+                .title(tr("打开实时注册表键"))
+                .confirm()
+                .child(Input::new(&entry))
+                .on_ok(move |_, w, cx| {
+                    let address = entry.read(cx).value().trim().to_owned();
+                    if let Err(problem) = super::super::registry::validate(&address) {
+                        error(problem);
+                        return false;
+                    }
+                    page.update(cx, |p, cx| p.set_side_path(side, address, w, cx))
+                        .is_ok()
+                })
+        });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn registry_edit(&mut self, side: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let address = self.spec.paths()[side].to_owned();
+        if self.busy || self.loading || !address.starts_with(super::super::registry::SCHEME) {
+            return;
+        }
+        let name = cx.new(|cx| InputState::new(w, cx).placeholder(tr("值名称，留空为默认值")));
+        let value_type = cx.new(|cx| {
+            InputState::new(w, cx).placeholder("REG_SZ / REG_DWORD / REG_BINARY / DELETE")
+        });
+        let value = cx.new(|cx| InputState::new(w, cx).placeholder(tr("值内容")));
+        let page = cx.entity().downgrade();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let (page, address, name, value_type, value) = (
+                page.clone(),
+                address.clone(),
+                name.clone(),
+                value_type.clone(),
+                value.clone(),
+            );
+            let contents = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(address.clone())
+                .child(Input::new(&name))
+                .child(Input::new(&value_type))
+                .child(Input::new(&value));
+            dialog
+                .title(tr("修改注册表值"))
+                .confirm()
+                .button_props(DialogButtonProps::default().ok_text(tr("应用")))
+                .child(contents)
+                .on_ok(move |_, w, cx| {
+                    let name = name.read(cx).value().to_string();
+                    let value_type = value_type.read(cx).value().to_string();
+                    let value = value.read(cx).value().to_string();
+                    let address = address.clone();
+                    page.update(cx, |p, cx| {
+                        if p.busy || p.spec.paths()[side] != address {
+                            return false;
+                        }
+                        p.run_disk_job(w, cx, "正在写入注册表…", true, move || {
+                            super::super::registry::edit_value(
+                                &address,
+                                &name,
+                                &value_type,
+                                &value,
+                            )?;
+                            Ok(tr("已更新注册表值").into())
+                        });
+                        true
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
     pub(super) fn browse_remote(&mut self, side: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         let current = self.spec.paths()[side];
         let address = cx.new(|cx| {
-            let mut input = InputState::new(w, cx).placeholder("sftp://host/path");
+            let mut input = InputState::new(w, cx).placeholder("sftp://host/path  ·  s3://bucket");
             if split_address(current).is_some() {
                 input.set_value(current, w, cx);
             }
             input
         });
+        let profile_name = cx.new(|cx| InputState::new(w, cx).placeholder(tr("连接名称")));
         let browser = cx.new(|_| RemoteBrowser {
             address: address.clone(),
+            profile_name,
             listed: None,
             dirs: vec![],
             status: String::new(),
             loading: false,
+            authorization: None,
         });
         let page = cx.entity().downgrade();
         w.open_alert_dialog(cx, move |dialog, _, _| {
@@ -50,7 +164,7 @@ impl Page {
                     let address = browser.read(cx).address.read(cx).value().trim().to_owned();
                     if split_address(&address).is_none() {
                         browser.update(cx, |b, cx| {
-                            b.status = tr("请输入 SFTP、FTP、FTPS 或 WebDAV 地址").into();
+                            b.status = tr("请输入支持的远程地址").into();
                             cx.notify();
                         });
                         return false;
@@ -71,7 +185,13 @@ impl Page {
 
 fn split_address(address: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = address.split_once("://")?;
-    if !matches!(scheme, "sftp" | "ftp" | "ftps" | "webdav" | "webdavs") {
+    if matches!(scheme, "onedrive" | "dropbox") {
+        return Some((&address[..scheme.len() + 3], rest.trim_start_matches('/')));
+    }
+    if !matches!(
+        scheme,
+        "sftp" | "ftp" | "ftps" | "webdav" | "webdavs" | "s3"
+    ) {
         return None;
     }
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -89,7 +209,7 @@ fn parent(address: &str) -> Option<String> {
         return None;
     }
     let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-    Some(format!("{server}/{parent}"))
+    Some(join_address(server, parent))
 }
 
 fn is_child(name: &str) -> bool {
@@ -97,20 +217,117 @@ fn is_child(name: &str) -> bool {
 }
 
 fn child_address(address: &str, name: &str) -> String {
-    let address = address.trim_end_matches('/');
     if address.starts_with("webdav://") || address.starts_with("webdavs://") {
-        return format!("{address}/{}", crate::vfs::webdav::encode_segment(name));
+        return join_address(address, &crate::vfs::webdav::encode_segment(name));
     }
-    format!("{address}/{name}")
+    join_address(address, name)
+}
+
+fn join_address(base: &str, segment: &str) -> String {
+    if base.ends_with("://") {
+        format!("{base}{segment}")
+    } else {
+        format!("{}/{segment}", base.trim_end_matches('/'))
+    }
+}
+
+fn profile_address(address: &str) -> anyhow::Result<&str> {
+    let (server, _) =
+        split_address(address).ok_or_else(|| anyhow::anyhow!("请输入支持的远程地址"))?;
+    let (_, authority) = server.split_once("://").unwrap();
+    let (credentials, _) = crate::vfs::split_auth(authority);
+    anyhow::ensure!(
+        credentials.is_none_or(|user| !user.contains(':')),
+        "连接配置请使用不含密码的地址"
+    );
+    Ok(address)
 }
 
 impl RemoteBrowser {
+    fn authorize(&mut self, provider: Provider, w: &mut Window, cx: &mut Context<Self>) {
+        if self.authorization.is_some() {
+            return;
+        }
+        let authorization = match Authorization::begin(provider) {
+            Ok(authorization) => authorization,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.authorization = Some(cancelled.clone());
+        self.status = tr("请在浏览器中完成云盘授权").into();
+        cx.open_url(authorization.url.as_str());
+        let job = cx.background_spawn(async move { authorization.finish(&cancelled) });
+        cx.spawn_in(w, async move |browser, cx| {
+            let result = job.await;
+            let _ = browser.update_in(cx, |browser, w, cx| {
+                browser.authorization = None;
+                match result {
+                    Ok(()) => browser.list(
+                        match provider {
+                            Provider::OneDrive => "onedrive://",
+                            Provider::Dropbox => "dropbox://",
+                        }
+                        .into(),
+                        w,
+                        cx,
+                    ),
+                    Err(error) => {
+                        browser.status = error.to_string();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_profile(&mut self, remove: bool, cx: &mut Context<Self>) {
+        let name = self.profile_name.read(cx).value();
+        let name = name.trim();
+        let result = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(!name.is_empty(), "请输入连接名称");
+            let mut settings = cx.global::<settings::Settings>().clone();
+            if remove {
+                anyhow::ensure!(
+                    settings.remote_profiles.remove(name).is_some(),
+                    "没有此连接"
+                );
+            } else {
+                let address = self.address.read(cx).value();
+                let address = profile_address(address.trim())?;
+                settings
+                    .remote_profiles
+                    .insert(name.to_owned(), address.to_owned());
+            }
+            settings.save()?;
+            cx.set_global(settings);
+            Ok(())
+        })();
+        self.status = result.map_or_else(
+            |error| error.to_string(),
+            |()| {
+                tr(if remove {
+                    "已删除连接"
+                } else {
+                    "已保存连接"
+                })
+                .into()
+            },
+        );
+        cx.notify();
+    }
+
     fn list(&mut self, address: String, w: &mut Window, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         if split_address(&address).is_none() {
-            self.status = tr("请输入 SFTP、FTP、FTPS 或 WebDAV 地址").into();
+            self.status = tr("请输入支持的远程地址").into();
             cx.notify();
             return;
         }
@@ -154,11 +371,85 @@ impl Render for RemoteBrowser {
         let address = self.address.read(cx).value();
         let parent = parent(address.trim());
         let showing = self.listed.as_deref() == Some(address.trim());
+        let profiles = cx.global::<settings::Settings>().remote_profiles.clone();
+        let browser = cx.entity().downgrade();
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(Input::new(&self.address))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(
+                        [
+                            ("onedrive-sign-in", "登录 OneDrive…", Provider::OneDrive),
+                            ("dropbox-sign-in", "登录 Dropbox…", Provider::Dropbox),
+                        ]
+                        .into_iter()
+                        .map(|(id, name, provider)| {
+                            Button::new(id)
+                                .small()
+                                .label(tr(name))
+                                .disabled(self.loading || self.authorization.is_some())
+                                .on_click(
+                                    cx.listener(move |b, _, w, cx| b.authorize(provider, w, cx)),
+                                )
+                        }),
+                    )
+                    .when_some(self.authorization.clone(), |row, cancelled| {
+                        row.child(
+                            Button::new("cancel-cloud-auth")
+                                .small()
+                                .ghost()
+                                .label(tr("取消授权"))
+                                .on_click(move |_, _, _| cancelled.store(true, Ordering::Relaxed)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("remote-profiles")
+                            .small()
+                            .label(tr("已保存的连接"))
+                            .disabled(profiles.is_empty())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (name, address) in &profiles {
+                                    let (name, address, browser) =
+                                        (name.clone(), address.clone(), browser.clone());
+                                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                        move |_, w, cx| {
+                                            let _ = browser.update(cx, |b, cx| {
+                                                b.profile_name.update(cx, |field, cx| {
+                                                    field.set_value(&name, w, cx)
+                                                });
+                                                b.list(address.clone(), w, cx);
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.profile_name).small()))
+                    .child(
+                        Button::new("remote-save-profile")
+                            .small()
+                            .label(tr("保存连接"))
+                            .on_click(cx.listener(|b, _, _, cx| b.save_profile(false, cx))),
+                    )
+                    .child(
+                        Button::new("remote-remove-profile")
+                            .small()
+                            .ghost()
+                            .label(tr("删除"))
+                            .on_click(cx.listener(|b, _, _, cx| b.save_profile(true, cx))),
+                    ),
+            )
             .child(
                 div()
                     .flex()

@@ -374,6 +374,7 @@ mod tests {
             mtime: UNIX_EPOCH,
             mode: None,
             symlink: None,
+            attributes: Default::default(),
         })
     }
 

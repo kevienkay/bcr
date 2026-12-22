@@ -92,6 +92,59 @@ pub fn build_merge3_plan(
     filter: &crate::fsscan::Filter,
     compare_content: bool,
 ) -> io::Result<(Vec<Merge3PlanItem>, Merge3Stats)> {
+    build_three_way(base, left, right, filter, compare_content, false)
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub(crate) fn build_folder_plan(
+    base: Option<&dyn Vfs>,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    filter: &crate::fsscan::Filter,
+) -> io::Result<(Vec<Merge3PlanItem>, Merge3Stats)> {
+    if left.metadata_only() || right.metadata_only() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "目录快照不支持合并",
+        ));
+    }
+    if let Some(base) = base {
+        return build_three_way(base, left, right, filter, true, true);
+    }
+    let left_files = left.scan(filter)?;
+    let right_files = right.scan(filter)?;
+    let mut stats = Merge3Stats::default();
+    let plan = left_files
+        .keys()
+        .chain(right_files.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|rel| {
+            let has_left = left_files.contains_key(rel);
+            let conflicted = has_left
+                && right_files.contains_key(rel)
+                && !crate::vfs::content_equal_vfs(left, right, rel)?;
+            stats.copied += 1;
+            stats.conflicts += usize::from(conflicted);
+            Ok(Merge3PlanItem {
+                rel: rel.clone(),
+                op: "copy".into(),
+                from: Some(if has_left { "left" } else { "right" }.into()),
+                conflicted,
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((plan, stats))
+}
+
+fn build_three_way(
+    base: &dyn Vfs,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    filter: &crate::fsscan::Filter,
+    compare_content: bool,
+    complete_output: bool,
+) -> io::Result<(Vec<Merge3PlanItem>, Merge3Stats)> {
     // 复用 compare3 的三路扫描/分类逻辑
     let tri = crate::compare3::compare3_vfs(base, left, right, filter, compare_content)
         .map_err(|e| io::Error::new(e.kind(), format!("compare3_vfs: {e}")))?;
@@ -105,7 +158,23 @@ pub fn build_merge3_plan(
         match entry.status {
             S::Same => {
                 stats.same += 1;
-                // 相同文件不需要复制
+                if complete_output {
+                    plan.push(Merge3PlanItem {
+                        rel: rel.clone(),
+                        op: "copy".into(),
+                        from: Some("left".into()),
+                        conflicted: false,
+                    });
+                }
+            }
+            S::BaseOnly if complete_output => {
+                plan.push(Merge3PlanItem {
+                    rel: rel.clone(),
+                    op: "delete".into(),
+                    from: None,
+                    conflicted: false,
+                });
+                stats.deleted += 1;
             }
             S::BaseOnly => {
                 plan.push(Merge3PlanItem {
@@ -172,6 +241,15 @@ pub fn build_merge3_plan(
                 });
                 stats.copied += 1;
             }
+            S::BothModified if complete_output => {
+                plan.push(Merge3PlanItem {
+                    rel: rel.clone(),
+                    op: "copy".into(),
+                    from: Some("left".into()),
+                    conflicted: false,
+                });
+                stats.copied += 1;
+            }
             S::BothModified | S::Conflict => {
                 // 两侧都改（或两侧新增不同）→ 尝试文本三路合并
                 let b_ok = base.read(rel).map(|d| !is_binary(&d)).unwrap_or(false);
@@ -216,6 +294,18 @@ pub fn execute_plan(
     algo: Algorithm,
     dry_run: bool,
 ) -> io::Result<usize> {
+    execute_folder_plan(Some(base), left, right, out, plan, algo, dry_run)
+}
+
+pub(crate) fn execute_folder_plan(
+    base: Option<&dyn Vfs>,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    out: &dyn Vfs,
+    plan: &[Merge3PlanItem],
+    algo: Algorithm,
+    dry_run: bool,
+) -> io::Result<usize> {
     let mut conflicts = 0usize;
     for item in plan {
         if dry_run {
@@ -235,7 +325,7 @@ pub fn execute_plan(
         match item.op.as_str() {
             "copy" => {
                 let src: &dyn Vfs = match item.from.as_deref() {
-                    Some("base") => base,
+                    Some("base") => required_base(base)?,
                     Some("right") => right,
                     _ => left,
                 };
@@ -243,7 +333,7 @@ pub fn execute_plan(
                 conflicts += usize::from(item.conflicted);
             }
             "merge" => {
-                let b = base.read(&item.rel)?;
+                let b = required_base(base)?.read(&item.rel)?;
                 let l = left.read(&item.rel)?;
                 let r = right.read(&item.rel)?;
                 let merged = merge_text(&b, &l, &r, algo, &mut conflicts)?;
@@ -258,6 +348,42 @@ pub fn execute_plan(
         }
     }
     Ok(conflicts)
+}
+
+fn required_base(base: Option<&dyn Vfs>) -> io::Result<&dyn Vfs> {
+    base.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少共同祖先"))
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub(crate) fn in_place_merges(
+    base: Option<&dyn Vfs>,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    plan: &[Merge3PlanItem],
+) -> io::Result<Vec<(String, Vec<u8>)>> {
+    let mut conflicts = 0;
+    let mut output = Vec::new();
+    for item in plan {
+        if item.conflicted {
+            conflicts += 1;
+        }
+        if item.op == "merge" {
+            let bytes = merge_text(
+                &required_base(base)?.read(&item.rel)?,
+                &left.read(&item.rel)?,
+                &right.read(&item.rel)?,
+                Algorithm::Patience,
+                &mut conflicts,
+            )?;
+            output.push((item.rel.clone(), bytes));
+        }
+    }
+    if conflicts != 0 {
+        return Err(io::Error::other(format!(
+            "请先解决 {conflicts} 项冲突，再覆盖输入目录"
+        )));
+    }
+    Ok(output)
 }
 
 /// 三路文本合并：复用 merge::compute_blocks，冲突块输出冲突标记。

@@ -128,7 +128,7 @@ impl SyncOp {
                 rel,
                 src_rel: Some(s),
                 from_src: false,
-            } => format!("复制 {rel} → {s}"),
+            } => format!("复制 {rel} ← {s}"),
             SyncOp::Copy {
                 rel,
                 from_src: true,
@@ -171,6 +171,73 @@ pub fn build_plan(
     filter: &Filter,
     ignore_structure: bool,
 ) -> Result<Vec<SyncOp>, String> {
+    build_plan_inner(
+        mode,
+        compare_content,
+        src_vfs,
+        dst_vfs,
+        filter,
+        ignore_structure,
+        None,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncPaths {
+    pub files: [Option<(String, u64, SystemTime)>; 2],
+    pub blocked: [bool; 2],
+}
+
+type Inventory = std::collections::BTreeMap<String, crate::fsscan::FileMeta>;
+
+impl SyncPaths {
+    fn new(paths: [Option<&str>; 2], inventories: [&Inventory; 2]) -> Self {
+        let files = std::array::from_fn(|side| {
+            let path = paths[side]?;
+            let meta = inventories[side].get(path)?;
+            Some((path.to_owned(), meta.size, meta.mtime))
+        });
+        let blocked = std::array::from_fn(|side| {
+            paths[side].is_none()
+                && paths[1 - side].is_some_and(|path| inventories[side].contains_key(path))
+        });
+        Self { files, blocked }
+    }
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub(crate) fn build_preview(
+    mode: &str,
+    compare_content: bool,
+    left: &dyn Vfs,
+    right: &dyn Vfs,
+    filter: &Filter,
+) -> Result<(Vec<SyncOp>, Vec<SyncPaths>), String> {
+    let mut paths = Vec::new();
+    let plan = build_plan_inner(
+        mode,
+        compare_content,
+        left,
+        right,
+        filter,
+        false,
+        Some(&mut paths),
+    )?;
+    Ok((plan, paths))
+}
+
+fn build_plan_inner(
+    mode: &str,
+    compare_content: bool,
+    src_vfs: &dyn Vfs,
+    dst_vfs: &dyn Vfs,
+    filter: &Filter,
+    ignore_structure: bool,
+    preview_paths: Option<&mut Vec<SyncPaths>>,
+) -> Result<Vec<SyncOp>, String> {
+    if src_vfs.metadata_only() || dst_vfs.metadata_only() {
+        return Err("目录快照不支持同步".into());
+    }
     let mut src_map = src_vfs
         .scan(filter)
         .map_err(|e| format!("扫描源目录失败: {}", e))?;
@@ -186,6 +253,7 @@ pub fn build_plan(
             filter,
             &src_map,
             &dst_map,
+            preview_paths,
         );
     }
 
@@ -400,17 +468,28 @@ pub fn build_plan(
         }
     }
 
+    if let Some(paths) = preview_paths {
+        paths.extend(plan.iter().map(|op| {
+            let pair = match op {
+                SyncOp::Rename { .. } | SyncOp::RmDir { .. } => [None, None],
+                _ => [Some(op.rel()); 2],
+            };
+            SyncPaths::new(pair, [&src_map, &dst_map])
+        }));
+    }
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn folder_plan(
     mode: &str,
     compare_content: bool,
     left: &dyn Vfs,
     right: &dyn Vfs,
     filter: &Filter,
-    left_map: &std::collections::BTreeMap<String, crate::fsscan::FileMeta>,
-    right_map: &std::collections::BTreeMap<String, crate::fsscan::FileMeta>,
+    left_map: &Inventory,
+    right_map: &Inventory,
+    mut preview_paths: Option<&mut Vec<SyncPaths>>,
 ) -> Result<Vec<SyncOp>, String> {
     filter.folder.validate().map_err(|e| e.to_string())?;
     let mut plan = Vec::new();
@@ -420,6 +499,12 @@ fn folder_plan(
         from_src,
     };
     for pair in filter.folder.align(left_map, right_map) {
+        let paths = preview_paths.as_ref().map(|_| {
+            SyncPaths::new(
+                [pair.0.as_deref(), pair.1.as_deref()],
+                [left_map, right_map],
+            )
+        });
         let op = match pair {
             (Some(l), Some(r)) => {
                 let (a, b) = (&left_map[&l], &right_map[&r]);
@@ -465,6 +550,9 @@ fn folder_plan(
             },
             (None, None) => unreachable!(),
         };
+        if let (Some(preview), Some(paths)) = (&mut preview_paths, paths) {
+            preview.push(paths);
+        }
         plan.push(op);
     }
     Ok(plan)

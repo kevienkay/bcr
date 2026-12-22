@@ -164,6 +164,34 @@ impl Vfs for S3Vfs {
         self.desc.clone()
     }
 
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        let mut dirs = Vec::new();
+        let mut token = None;
+        loop {
+            let (page, _) = self
+                .bucket
+                .list_page_blocking(self.prefix.clone(), Some("/".into()), token, None, None)
+                .map_err(|error| io::Error::other(format!("S3 list: {error}")))?;
+            dirs.extend(
+                page.common_prefixes
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| {
+                        entry
+                            .prefix
+                            .strip_prefix(&self.prefix)
+                            .and_then(|path| path.strip_suffix('/'))
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned)
+                    }),
+            );
+            token = page.next_continuation_token;
+            if token.is_none() {
+                return Ok(dirs);
+            }
+        }
+    }
+
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {
         let objs = self.list_objects()?;
         let mut map = BTreeMap::new();
@@ -178,6 +206,7 @@ impl Vfs for S3Vfs {
                     mtime,
                     mode: None,
                     symlink: None,
+                    attributes: Default::default(),
                 },
             );
         }

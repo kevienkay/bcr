@@ -20,6 +20,15 @@ pub struct FileMeta {
     pub mode: Option<u32>,
     /// 符号链接目标（普通文件为 None）
     pub symlink: Option<String>,
+    #[serde(default)]
+    pub attributes: FileAttributes,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct FileAttributes {
+    pub owner: Option<u32>,
+    pub group: Option<u32>,
+    pub windows: Option<u32>,
 }
 
 /// 统一相对路径分隔符：Windows 的 `\` 转为 `/`。
@@ -88,9 +97,14 @@ impl Filter {
 pub(crate) struct FolderRules {
     pub pairs: Vec<[String; 2]>,
     pub extensions: Vec<[String; 2]>,
+    pub names: Vec<[String; 2]>,
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub modified_days: Option<u32>,
+    pub owner: Option<u32>,
+    pub group: Option<u32>,
+    pub links: Option<bool>,
+    pub windows_mask: Option<u32>,
 }
 
 type Inventory = BTreeMap<String, FileMeta>;
@@ -132,6 +146,13 @@ impl FolderRules {
                 }
             }
         }
+        for pair in &self.names {
+            if pair.iter().any(|name| {
+                name.matches('*').count() != 1 || name.contains(['/', '\\', ':', '=', ';', '?'])
+            }) {
+                return Err(error("文件名映射每侧需要一个 *，例如 Apples*=Bananas*"));
+            }
+        }
         Ok(())
     }
 
@@ -152,6 +173,24 @@ impl FolderRules {
         }
         for path in left.keys() {
             match_paths(path, path);
+        }
+        for [source, target] in &self.names {
+            let Some((prefix, suffix)) = source.split_once('*') else {
+                continue;
+            };
+            let Some((before, after)) = target.split_once('*') else {
+                continue;
+            };
+            for path in left.keys() {
+                let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                if let Some(value) = name
+                    .strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(suffix))
+                {
+                    let separator = if parent.is_empty() { "" } else { "/" };
+                    match_paths(path, &format!("{parent}{separator}{before}{value}{after}"));
+                }
+            }
         }
         let extensions = self
             .extensions
@@ -197,6 +236,20 @@ impl FolderRules {
             && self.modified_days.is_none_or(|days| {
                 now.duration_since(meta.mtime).unwrap_or_default().as_secs()
                     <= u64::from(days) * 86_400
+            })
+            && self
+                .owner
+                .is_none_or(|owner| meta.attributes.owner == Some(owner))
+            && self
+                .group
+                .is_none_or(|group| meta.attributes.group == Some(group))
+            && self
+                .links
+                .is_none_or(|links| meta.symlink.is_some() == links)
+            && self.windows_mask.is_none_or(|mask| {
+                meta.attributes
+                    .windows
+                    .is_some_and(|attrs| attrs & mask == mask)
             })
     }
 }
@@ -284,12 +337,37 @@ pub fn scan(root: &Path, filter: &Filter) -> io::Result<BTreeMap<String, FileMet
                 mtime: meta.modified().unwrap_or(UNIX_EPOCH),
                 mode: unix_mode(&meta),
                 symlink,
+                attributes: file_attributes(&meta),
             },
         );
     }
     Ok(map)
 }
 
+fn file_attributes(meta: &std::fs::Metadata) -> FileAttributes {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileAttributes {
+            owner: Some(meta.uid()),
+            group: Some(meta.gid()),
+            windows: None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        FileAttributes {
+            windows: Some(meta.file_attributes()),
+            ..FileAttributes::default()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        FileAttributes::default()
+    }
+}
 /// Unix 权限位（非 Unix 平台返回 None）
 #[cfg(unix)]
 fn unix_mode(meta: &std::fs::Metadata) -> Option<u32> {

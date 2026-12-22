@@ -156,6 +156,28 @@ $WxsTemplate = @'
           <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --open &quot;%1&quot;" />
         </RegistryKey>
       </Component>
+      <Component Id="ExplorerComparePair" Guid="{C0E1AF25-964F-4908-B4B6-9B2BA975950D}" Directory="INSTALLDIR" Win64="yes">
+        <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\bcr.SelectLeft">
+          <RegistryValue Type="string" Value="Select Left in bcr" KeyPath="yes" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --select-left &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\bcr.CompareWithLeft">
+          <RegistryValue Type="string" Value="Compare with Left in bcr" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --compare-with-left &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\bcr.SelectLeft">
+          <RegistryValue Type="string" Value="Select Left in bcr" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --select-left &quot;%1&quot;" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="Software\Classes\Directory\shell\bcr.CompareWithLeft">
+          <RegistryValue Type="string" Value="Compare with Left in bcr" />
+          <RegistryValue Name="MultiSelectModel" Type="string" Value="Single" />
+          <RegistryValue Key="command" Type="string" Value="&quot;[#F1]&quot; gui --compare-with-left &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Product>

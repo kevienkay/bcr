@@ -402,6 +402,8 @@ fn execute_step(
                 print: bool_param(step, "print"),
                 report_template: str_param(step, "report_template"),
                 report_link_files: bool_param(step, "report_link_files"),
+                report_detail_files: None,
+                report_detail_kib: None,
                 summary: false,
                 html: None,
                 txt: None,

@@ -21,6 +21,10 @@ const CONTENT: &str = "https://content.dropboxapi.com/2";
 
 /// 凭证来源：BCR_DROPBOX_TOKEN 环境变量优先，其次 ~/.bcr-cloud.toml
 fn token() -> Option<String> {
+    #[cfg(not(feature = "legacy-egui"))]
+    if let Some(token) = super::cloud_auth::token(super::cloud_auth::Provider::Dropbox) {
+        return Some(token);
+    }
     if let Ok(t) = std::env::var("BCR_DROPBOX_TOKEN") {
         if !t.is_empty() {
             return Some(t);
@@ -70,9 +74,7 @@ struct DboxEntry {
 #[derive(Deserialize)]
 struct ListResp {
     entries: Vec<DboxEntry>,
-    #[allow(dead_code)]
     has_more: bool,
-    #[allow(dead_code)]
     cursor: Option<String>,
 }
 
@@ -114,56 +116,60 @@ impl DropboxVfs {
         }
     }
 
-    /// 递归扫描目录（连接复用 list_folder + cursor 分页）
+    fn list_dir(&self, dir: &str) -> io::Result<Vec<DboxEntry>> {
+        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let mut endpoint = "list_folder";
+        let mut body = serde_json::json!({ "path": dir.trim_end_matches('/'), "recursive": false, "include_deleted": false });
+        let mut entries = Vec::new();
+        loop {
+            let resp = self
+                .client
+                .post(format!("{API}/files/{endpoint}"))
+                .header(AUTHORIZATION, &auth)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_string())
+                .send()
+                .map_err(|e| io::Error::other(format!("Dropbox {endpoint}: {e}")))?;
+            if !resp.status().is_success() {
+                return Err(io::Error::other(format!(
+                    "Dropbox {endpoint} HTTP {}",
+                    resp.status()
+                )));
+            }
+            let page: ListResp = serde_json::from_slice(&resp.bytes().map_err(io::Error::other)?)
+                .map_err(io::Error::other)?;
+            entries.extend(page.entries);
+            if !page.has_more {
+                return Ok(entries);
+            }
+            let cursor = page
+                .cursor
+                .ok_or_else(|| io::Error::other("Dropbox 未返回分页游标"))?;
+            endpoint = "list_folder/continue";
+            body = serde_json::json!({ "cursor": cursor });
+        }
+    }
+
     fn scan_rec(
         &self,
-        dir: &str,
-        root: &str,
+        prefix: &str,
         filter: &Filter,
         out: &mut BTreeMap<String, FileMeta>,
     ) -> io::Result<()> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
-        // list_folder
-        let body = serde_json::json!({ "path": dir, "recursive": false, "include_deleted": false });
-        let resp = self
-            .client
-            .post(format!("{}/files/list_folder", API))
-            .header(AUTHORIZATION, &auth)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-            .send()
-            .map_err(|e| io::Error::other(format!("Dropbox list_folder 失败: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(io::Error::other(format!(
-                "Dropbox list_folder {} HTTP {}",
-                dir,
-                resp.status()
-            )));
-        }
-        let bytes = resp
-            .bytes()
-            .map_err(|e| io::Error::other(format!("Dropbox 响应读取失败: {e}")))?;
-        let list: ListResp = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::other(format!("Dropbox 响应解析失败: {e}")))?;
-        for entry in list.entries {
+        for entry in self.list_dir(&self.path(prefix))? {
             if entry.name.is_empty() {
                 continue;
             }
-            let rel = if dir == root {
-                entry.name.clone()
+            let rel = if prefix.is_empty() {
+                entry.name
             } else {
-                format!(
-                    "{}/{}",
-                    dir.trim_start_matches(root).trim_start_matches('/'),
-                    entry.name
-                )
+                format!("{prefix}/{}", entry.name)
             };
-            let rel = rel.trim_start_matches('/').to_string();
             if entry.tag == "folder" {
                 if filter.is_excluded(&rel) || filter.is_excluded(&format!("{rel}/")) {
                     continue;
                 }
-                self.scan_rec(&self.path(&rel), root, filter, out)?;
+                self.scan_rec(&rel, filter, out)?;
             } else if entry.tag == "file" && filter.accept(&rel) {
                 out.insert(
                     rel,
@@ -172,6 +178,7 @@ impl DropboxVfs {
                         mtime: parse_dbox_date(entry.server_modified.as_deref()),
                         mode: None,
                         symlink: None,
+                        attributes: Default::default(),
                     },
                 );
             }
@@ -233,9 +240,18 @@ impl Vfs for DropboxVfs {
         self.desc.clone()
     }
 
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .list_dir(&self.root)?
+            .into_iter()
+            .filter(|entry| entry.tag == "folder")
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {
         let mut map = BTreeMap::new();
-        self.scan_rec(&self.root, &self.root, filter, &mut map)?;
+        self.scan_rec("", filter, &mut map)?;
         Ok(map)
     }
 

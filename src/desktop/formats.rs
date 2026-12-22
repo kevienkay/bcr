@@ -34,6 +34,7 @@ pub(super) struct TableRules {
     pub mapping: Vec<[String; 2]>,
     pub ignored: Vec<String>,
     pub tolerance: Option<f64>,
+    pub date_tolerance_seconds: Option<u64>,
 }
 
 impl TableFiles {
@@ -136,6 +137,7 @@ impl TableFiles {
             || !rules.mapping.is_empty()
             || !rules.ignored.is_empty()
             || rules.tolerance.is_some()
+            || rules.date_tolerance_seconds.is_some()
         {
             stats.modified = 0;
             stats.same = 0;
@@ -148,7 +150,7 @@ impl TableFiles {
                         .filter_map(|(i, pair)| {
                             let l = pair[0].and_then(|col| a.rows[l].get(col));
                             let r = pair[1].and_then(|col| b.rows[r].get(col));
-                            (included[i] && !same_cell(l, r, rules.tolerance)).then_some(i)
+                            (included[i] && !same_cell(l, r, rules)).then_some(i)
                         })
                         .collect();
                     row.status = if row.changed_cols.is_empty() {
@@ -341,17 +343,41 @@ impl TableFiles {
     }
 }
 
-fn same_cell(left: Option<&String>, right: Option<&String>, tolerance: Option<f64>) -> bool {
+fn same_cell(left: Option<&String>, right: Option<&String>, rules: &TableRules) -> bool {
     let [left, right] = [left, right].map(|value| value.map(String::as_str).unwrap_or_default());
     if left == right {
         return true;
     }
-    tolerance.is_some_and(|limit| {
+    rules.tolerance.is_some_and(|limit| {
         let (Ok(a), Ok(b)) = (left.trim().parse::<f64>(), right.trim().parse::<f64>()) else {
             return false;
         };
         a.is_finite() && b.is_finite() && (a - b).abs() <= limit
+    }) || rules.date_tolerance_seconds.is_some_and(|seconds| {
+        let Some(left) = date_millis(left.trim()) else {
+            return false;
+        };
+        let Some(right) = date_millis(right.trim()) else {
+            return false;
+        };
+        left.abs_diff(right) <= seconds.saturating_mul(1000)
     })
+}
+
+fn date_millis(value: &str) -> Option<i64> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    if let Ok(date) = DateTime::parse_from_rfc3339(value) {
+        return Some(date.timestamp_millis());
+    }
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+        .into_iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .or_else(|| {
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+        })
+        .map(|date| date.and_utc().timestamp_millis())
 }
 
 pub struct HexFiles {

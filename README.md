@@ -98,10 +98,10 @@ python -m pip install ./bindings
 | 功能 | 支持内容 |
 | --- | --- |
 | 文本比较与编辑 | 行级和字符级高亮、同步滚动、自动换行、查找替换、忽略规则、左右复制、撤销/重做、原编码保存 |
-| 文件夹比较 | 递归比较、内容校验、移动/重命名检测、包含/排除规则、树形浏览与多选操作 |
-| 三路比较与合并 | 文本合并、冲突导航、逐块/逐行采用、结果预览；三路文件夹比较与合并 |
-| 目录同步 | 单向更新、镜像、双向同步、执行前预览 |
-| CSV / TSV | 按行或主键对齐、列级差异、单元格编辑、行列操作、排序和保存 |
+| 文件夹比较 | 元数据和内容比较、移动检测、文件名配对、目录快照和按文本规则比较 |
+| 比较与合并 | 三路文本合并、逐块或逐行解决冲突、两路或三路文件夹合并 |
+| 目录同步 | 单向更新、镜像、双向同步、预览和逐项修改动作 |
+| 表格 | CSV/TSV 编辑、主键和列对齐、Excel/HTML 导入、数字与日期容差 |
 | 十六进制比较 | 字节差异、偏移跳转、字节序显示、编辑与双向复制 |
 | 图片比较 | PNG/JPEG/GIF/WebP/BMP、多帧、差异叠加、旋转翻转、容差与偏移调整 |
 | 媒体比较 | 媒体元数据、音频标签比较，以及 GUI 中的 WAV 波形 |
@@ -121,6 +121,7 @@ bcr gui old.txt new.txt               # 文本比较
 bcr gui old-dir new-dir               # 文件夹比较
 bcr gui --merge base.txt left.txt right.txt
 bcr gui --merge-dir base-dir left-dir right-dir output-dir
+bcr gui --merge-dir left-dir right-dir output-dir
 bcr gui --edit notes.txt              # 单文件编辑
 bcr gui --patch changes.patch         # 查看补丁
 bcr gui --workspace workspace.toml    # 打开工作空间
@@ -152,6 +153,10 @@ bcr imgcmp old.png new.png
 # 导出报告或 JSON 结果
 bcr compare old-dir new-dir --html report.html
 bcr compare old-dir new-dir --json
+
+# 保存目录元数据并与后续状态比较
+bcr snapshot old-dir -o before.bcr-snapshot.json
+bcr compare before.bcr-snapshot.json new-dir
 ```
 
 同步模式中，`update` 复制新增和更新文件，`mirror` 还会删除目标侧独有文件，`two-way` 双向同步。先用 `--dry-run` 检查计划；双向同步需检查内容时加 `--compare-content`。

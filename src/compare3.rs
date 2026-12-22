@@ -160,6 +160,12 @@ pub fn compare3_vfs(
     filter: &Filter,
     compare_content: bool,
 ) -> io::Result<TriResult> {
+    if [base, left, right].iter().any(|side| side.metadata_only()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "目录快照仅支持两路目录比较",
+        ));
+    }
     let b_map = base.scan(filter)?;
     let l_map = left.scan(filter)?;
     let r_map = right.scan(filter)?;

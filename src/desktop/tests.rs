@@ -1,7 +1,7 @@
 use super::{
-    engine::{self, Model},
+    engine::{self, Model, Tag},
     page::Page,
-    Spec,
+    Kind, Spec,
 };
 use gpui_kit::{
     base::Root,
@@ -691,6 +691,102 @@ fn table_rules_match_reordered_keys_and_apply_numeric_tolerance() {
     assert_eq!(rows[2].tag, engine::Tag::Replace);
     assert_eq!(table.matching_column(1, 2), Some(0));
     assert!(table.serialize(1).starts_with("stamp,amount,key\n"));
+}
+
+#[test]
+fn table_date_tolerance_handles_time_zones_and_keeps_numeric_values_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["a.csv", "b.csv"].map(|file| dir.path().join(file));
+    std::fs::write(
+        &left,
+        "id,time,value\n1,2026-12-22T09:00:00+08:00,1\n2,2026-12-22,200\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &right,
+        "id,time,value\n1,2026-12-22T01:00:01Z,1\n2,2026-12-23,201\n",
+    )
+    .unwrap();
+    let mut table = super::formats::TableFiles::load(&Spec::pair(
+        left.display().to_string(),
+        right.display().to_string(),
+    ))
+    .unwrap();
+    let rules = super::formats::TableRules {
+        date_tolerance_seconds: Some(2),
+        ..Default::default()
+    };
+    let (rows, _) = table.rows(Some("id"), &rules);
+    assert_eq!(rows[1].tag, Tag::Equal);
+    assert_eq!(rows[2].tag, Tag::Replace);
+    assert_eq!(table.aligned[1].changed_cols, [1, 2]);
+}
+
+#[test]
+fn directory_rules_match_wildcards_and_use_text_importance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [left, right] = ["left", "right"].map(|name| tmp.path().join(name));
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(left.join("old_code.rs"), "let n = 1; // previous\n").unwrap();
+    std::fs::write(right.join("new_code.rs"), "let n = 1; // updated\n").unwrap();
+    std::fs::write(left.join("real.rs"), "let n = 1;\n").unwrap();
+    std::fs::write(right.join("real.rs"), "let n = 2;\n").unwrap();
+    let mut spec = Spec::pair(left.display().to_string(), right.display().to_string());
+    spec.dir_text_rules = true;
+    spec.importance.comments = true;
+    spec.folder.names = vec![["old_*".into(), "new_*".into()]];
+    let data = super::grid::Data::load(&spec).unwrap().directory.unwrap();
+    assert_eq!(data.stats.same, 1);
+    assert_eq!(data.stats.differ, 1);
+    assert_eq!(data.entries[0].paired_right.as_deref(), Some("new_code.rs"));
+}
+
+#[test]
+fn folder_merge_preserves_common_files_and_refuses_in_place_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [base, left, right, out] =
+        ["base", "left", "right", "out"].map(|name| tmp.path().join(name));
+    for root in [&base, &left, &right] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join("shared"), "unchanged").unwrap();
+    }
+    std::fs::write(base.join("deleted"), "deleted by both").unwrap();
+    std::fs::write(left.join("only-left"), "left").unwrap();
+    std::fs::write(right.join("only-right"), "right").unwrap();
+    std::fs::write(left.join("conflict"), "version one").unwrap();
+    std::fs::write(right.join("conflict"), "version two").unwrap();
+    let mut spec = Spec {
+        kind: Kind::FolderMerge,
+        left: left.display().to_string(),
+        right: right.display().to_string(),
+        out: left.display().to_string(),
+        ..Default::default()
+    };
+    let mut plan = super::grid::Data::load(&spec).unwrap().plan.unwrap();
+    assert!(super::grid::Data::execute(&spec, &plan).is_err());
+    assert!(!left.join("only-right").exists());
+    let conflict = plan.iter_mut().find(|item| item.rel == "conflict").unwrap();
+    conflict.from = Some("right".into());
+    conflict.conflicted = false;
+    assert_eq!(super::grid::Data::execute(&spec, &plan).unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(left.join("conflict")).unwrap(),
+        "version two"
+    );
+    assert_eq!(
+        std::fs::read_to_string(left.join("only-right")).unwrap(),
+        "right"
+    );
+    spec.base = base.display().to_string();
+    spec.out = out.display().to_string();
+    let plan = super::grid::Data::load(&spec).unwrap().plan.unwrap();
+    assert_eq!(super::grid::Data::execute(&spec, &plan).unwrap(), 0);
+    assert_eq!(
+        std::fs::read_to_string(out.join("shared")).unwrap(),
+        "unchanged"
+    );
+    assert!(!out.join("deleted").exists());
 }
 
 #[test]

@@ -184,6 +184,7 @@ impl WebdavVfs {
                         mtime,
                         mode: None,
                         symlink: None,
+                        attributes: Default::default(),
                     },
                 );
             }

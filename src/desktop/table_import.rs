@@ -1,7 +1,7 @@
 use super::ext;
 use crate::csvcmp::Table;
 use anyhow::{ensure, Result};
-use calamine::Reader;
+use calamine::{Data, Reader};
 use scraper::{ElementRef, Html, Selector};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub(super) fn load(path: &str, kind: Kind) -> Result<Vec<(String, Table)>> {
                     let view = table(
                         sheet
                             .rows()
-                            .map(|row| row.iter().map(ToString::to_string).collect()),
+                            .map(|row| row.iter().map(workbook_cell).collect()),
                     );
                     Ok((name, view))
                 })
@@ -92,6 +92,17 @@ pub(super) fn load(path: &str, kind: Kind) -> Result<Vec<(String, Table)>> {
     };
     ensure!(!parts.is_empty(), "没有可比较的工作表或 HTML 表格");
     Ok(parts)
+}
+
+fn workbook_cell(cell: &Data) -> String {
+    if let Data::DateTime(value) = cell {
+        if !value.is_duration() {
+            if let Some(date) = value.as_datetime() {
+                return date.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            }
+        }
+    }
+    cell.to_string()
 }
 
 #[cfg(test)]

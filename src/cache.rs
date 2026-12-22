@@ -174,6 +174,7 @@ mod tests {
                 mtime: UNIX_EPOCH + std::time::Duration::from_secs(100),
                 mode: None,
                 symlink: None,
+                attributes: Default::default(),
             },
         );
         let s = snapshot_of(&meta);
@@ -207,6 +208,7 @@ mod tests {
             mtime: t,
             mode: None,
             symlink: None,
+            attributes: Default::default(),
         };
         let mut map = BTreeMap::new();
         map.insert("x".to_string(), meta);

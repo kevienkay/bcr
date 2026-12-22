@@ -211,6 +211,8 @@ fn run_run(a: &RunArgs) -> i32 {
         print: false,
         report_template: None,
         report_link_files: false,
+        report_detail_files: None,
+        report_detail_kib: None,
         json: false,
         summary: false,
         html: None,

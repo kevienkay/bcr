@@ -39,6 +39,23 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
             let inspection = spec.inspection();
             let [a, b] = [0, 1].map(|side| {
                 let path = spec.file_name(side);
+                if spec.kind == Kind::Diff && spec.member[side].is_empty() {
+                    if let Some(rule) = spec
+                        .file_format(path)
+                        .filter(|rule| !rule.converter.is_empty())
+                    {
+                        return super::file_formats::convert(path, &rule.converter);
+                    }
+                }
+                #[cfg(windows)]
+                if matches!(inspection, Some(super::inspect::Format::Registry))
+                    && path.starts_with(super::registry::SCHEME)
+                {
+                    let text = super::registry::read(path)?;
+                    let mut source = Source::decode(text.as_bytes());
+                    source.writable = false;
+                    return Ok(source);
+                }
                 let document = spec.kind != Kind::Patch && super::document_import::supports(path);
                 if !path.is_empty() && (inspection.is_some() || document) {
                     if spec.member[side].is_empty() {
@@ -99,15 +116,44 @@ impl Spec {
         }
     }
 
-    fn compare_text(&self, text: [String; 2]) -> anyhow::Result<Model> {
+    pub(super) fn file_format(&self, path: &str) -> Option<&file_formats::FileFormat> {
+        file_formats::matching(&self.formats, path)
+    }
+
+    pub(super) fn compare_text_files(
+        &self,
+        text: [String; 2],
+        manual: &[[usize; 2]],
+        paths: [&str; 2],
+    ) -> anyhow::Result<Model> {
+        let rules = paths.map(|path| self.file_format(path));
+        let alignment = if manual.is_empty() {
+            file_formats::anchors(
+                &text,
+                rules.map(|rule| rule.map_or("", |rule| rule.anchor.as_str())),
+            )?
+        } else {
+            Vec::new()
+        };
+        let syntax = std::array::from_fn::<_, 2, _>(|side| {
+            rules[side].map_or_else(|| paths[side].to_owned(), |rule| rule.grammar(paths[side]))
+        });
         engine::compare_aligned(
             text,
             &self.opts,
-            &[],
+            if manual.is_empty() {
+                &alignment
+            } else {
+                manual
+            },
             &self.replacements,
             &self.importance,
-            [0, 1].map(|side| self.file_name(side)),
+            syntax.each_ref().map(String::as_str),
         )
+    }
+
+    fn compare_text(&self, text: [String; 2]) -> anyhow::Result<Model> {
+        self.compare_text_files(text, &[], [0, 1].map(|side| self.file_name(side)))
     }
 }
 
@@ -130,9 +176,9 @@ pub(super) struct Page {
     stale: bool,
     wrap: bool,
     rules_open: bool,
-    pattern_flags: [bool; 2],
+    pattern_flags: [bool; 4],
     patterns: [Entity<InputState>; 2],
-    folder_fields: [Entity<InputState>; 4],
+    folder_fields: [Entity<InputState>; 9],
     importance_pattern: Entity<InputState>,
     status: String,
     observed_scroll: [f64; 2],
@@ -183,6 +229,11 @@ impl Page {
         matches!(self.spec.kind, Kind::Diff | Kind::Edit)
             && self.spec.inspection().is_none()
             && self.spec.member.iter().all(String::is_empty)
+            && !self.spec.paths().into_iter().any(|p| {
+                self.spec
+                    .file_format(p)
+                    .is_some_and(|rule| !rule.converter.is_empty())
+            })
             && !self
                 .spec
                 .paths()
@@ -213,8 +264,18 @@ impl Page {
             .unwrap_or_default();
         let patterns = ["*.rs, *.toml", "target/**, *.log"]
             .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
-        let folder_fields = ["txt=md; jpg=png", "字节", "字节", "天"]
-            .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
+        let folder_fields = [
+            "txt=md; jpg=png",
+            "字节",
+            "字节",
+            "天",
+            "Apples*=Bananas*",
+            "UID",
+            "GID",
+            "file / link",
+            "0x1000",
+        ]
+        .map(|example| cx.new(|cx| InputState::new(window, cx).placeholder(example)));
         let importance_pattern = cx.new(|cx| InputState::new(window, cx));
         let editors = [0, 1].map(|_| {
             cx.new(|cx| {
@@ -349,7 +410,7 @@ impl Page {
             patterns,
             folder_fields,
             importance_pattern,
-            pattern_flags: [true, false],
+            pattern_flags: [true, false, false, false],
             status: String::new(),
             observed_scroll: [0.; 2],
             observed_wrap: [0; 2],
@@ -392,6 +453,9 @@ impl Page {
         if self.busy {
             return;
         }
+        self.spec.formats = cx
+            .try_global::<settings::Settings>()
+            .map_or_else(Default::default, |settings| settings.file_formats.clone());
         self.pending = None;
         self.pending_copy = None;
         self.rules_open = false;
@@ -488,10 +552,8 @@ impl Page {
         }
         // Keep the displayed diff until install can replace its spacers and highlights together.
         self.stale = true;
-        let opts = self.spec.opts.clone();
+        let spec = self.spec.clone();
         let anchors = self.anchors.clone();
-        let replacements = self.spec.replacements.clone();
-        let importance = self.spec.importance.clone();
         let paths = [0, 1].map(|side| self.spec.file_name(side).to_owned());
         // Dropping the previous task cancels its continuation, including any pending install.
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
@@ -509,14 +571,7 @@ impl Page {
             };
             let result = cx
                 .background_spawn(async move {
-                    engine::compare_aligned(
-                        text,
-                        &opts,
-                        &anchors,
-                        &replacements,
-                        &importance,
-                        paths.each_ref().map(String::as_str),
-                    )
+                    spec.compare_text_files(text, &anchors, paths.each_ref().map(String::as_str))
                 })
                 .await;
             let _ = page.update_in(cx, |this, w, cx| match result {
@@ -543,7 +598,11 @@ impl Page {
             let d = self.editors[side].update(cx, |s, cx| {
                 if replace {
                     s.set_value(model.text[side].clone(), w, cx);
-                    let suffix = ext(self.spec.paths()[side]);
+                    let path = self.spec.file_name(side);
+                    let suffix = self
+                        .spec
+                        .file_format(path)
+                        .map_or_else(|| ext(path), |rule| ext(&rule.grammar(path)));
                     let language = match suffix.as_str() {
                         "rs" => "rust",
                         "py" => "python",
@@ -821,9 +880,7 @@ impl Page {
         let source_end = m.changes[i].bytes[source].end;
         let previous = m.clone();
         let mut text = m.text.clone();
-        let opts = self.spec.opts.clone();
-        let replacements = self.spec.replacements.clone();
-        let importance = self.spec.importance.clone();
+        let spec = self.spec.clone();
         let paths = [0, 1].map(|side| self.spec.file_name(side).to_owned());
         let copied_range = range.clone();
         // Prepare the new alignment before changing the editors so every frame
@@ -831,14 +888,7 @@ impl Page {
         let job = cx.background_spawn(async move {
             text[to].replace_range(copied_range, &value);
             (
-                engine::compare_aligned(
-                    text,
-                    &opts,
-                    &[],
-                    &replacements,
-                    &importance,
-                    paths.each_ref().map(String::as_str),
-                ),
+                spec.compare_text_files(text, &[], paths.each_ref().map(String::as_str)),
                 value,
             )
         });
@@ -1114,7 +1164,10 @@ impl Page {
         }
         self.picking = true;
         let response = pick(
-            matches!(self.spec.kind, Kind::Dir | Kind::Sync | Kind::FindFiles),
+            matches!(
+                self.spec.kind,
+                Kind::Dir | Kind::Sync | Kind::FindFiles | Kind::FolderMerge
+            ),
             "选择路径",
             cx,
         );
@@ -1223,8 +1276,19 @@ impl Page {
             }
             self.apply_filter(cx);
         } else if let Some(f) = &r.file {
-            let rel = [0, 1].map(|side| f.side_path(side));
             let paths = self.spec.paths();
+            let rel = [0, 1].map(|side| {
+                if crate::vfs::snapshot::source_path(paths[side]).is_some() {
+                    None
+                } else {
+                    f.side_path(side)
+                }
+            });
+            if rel.iter().all(Option::is_none) {
+                self.status = tr("目录快照只包含元数据").into();
+                cx.notify();
+                return;
+            }
             if !self.spec.paths().iter().all(|p| Path::new(p).is_dir()) {
                 let mut spec = Spec {
                     opts: self.spec.opts.clone(),
@@ -1242,6 +1306,9 @@ impl Page {
             if let [Some(l), Some(r)] = [&l, &r] {
                 let mut spec = Spec::pair(l.clone(), r.clone());
                 spec.opts = self.spec.opts.clone();
+                if let Some(settings) = cx.try_global::<settings::Settings>() {
+                    settings.apply_file_viewer(&mut spec);
+                }
                 cx.emit(spec)
             } else {
                 cx.emit(Spec {

@@ -11,6 +11,14 @@ pub struct GuiArgs {
     #[arg(long, num_args = 0.., conflicts_with_all = ["left", "right", "workspace", "edit", "merge", "merge_dir", "patch"])]
     pub open: Vec<String>,
 
+    /// 从文件管理器保存左侧路径。
+    #[arg(long, hide = true, conflicts_with_all = ["compare_with_left", "open", "left", "right", "workspace", "edit", "merge", "merge_dir", "patch"])]
+    pub select_left: Option<String>,
+
+    /// 从文件管理器比较当前路径和之前选中的左侧。
+    #[arg(long, hide = true, conflicts_with_all = ["open", "left", "right", "workspace", "edit", "merge", "merge_dir", "patch"])]
+    pub compare_with_left: Option<String>,
+
     /// 三路合并：BASE LEFT RIGHT（三个位置参数）
     #[arg(long = "merge", num_args = 3, value_names = ["BASE", "LEFT", "RIGHT"])]
     pub merge: Option<Vec<String>>,
@@ -43,11 +51,51 @@ pub struct GuiArgs {
     #[arg(long = "patch")]
     pub patch: Option<String>,
 
-    /// P37-1i：文件夹合并（BASE LEFT RIGHT 输出目录，BC Folder Merge）
-    #[arg(long = "merge-dir", num_args = 4, value_names = ["BASE", "LEFT", "RIGHT", "OUT"])]
+    /// 文件夹合并：LEFT RIGHT OUT，或 BASE LEFT RIGHT OUT
+    #[cfg_attr(not(feature = "legacy-egui"), arg(long = "merge-dir", num_args = 3..=4, value_name = "DIR"))]
+    #[cfg_attr(
+        feature = "legacy-egui",
+        arg(long = "merge-dir", num_args = 4, value_name = "DIR")
+    )]
     pub merge_dir: Option<Vec<String>>,
 
     /// 启动时载入工作空间文件（TOML）。
     #[arg(long = "workspace")]
     pub workspace: Option<String>,
+}
+
+impl GuiArgs {
+    pub fn resolve_shell_selection(&mut self) -> anyhow::Result<bool> {
+        if self.select_left.is_none() && self.compare_with_left.is_none() {
+            return Ok(false);
+        }
+        use std::io::Write as _;
+        let state = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("无法找到当前用户的配置目录"))?;
+        let path = state.join(".bcr-selected-left");
+        if let Some(left) = self.select_left.take() {
+            let left = std::path::absolute(left)?;
+            anyhow::ensure!(left.exists(), "左侧路径不存在");
+            let mut file = tempfile::NamedTempFile::new_in(&state)?;
+            file.write_all(left.to_string_lossy().as_bytes())?;
+            file.persist(path)?;
+            return Ok(true);
+        }
+        let left = std::fs::read_to_string(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("请先在文件管理器中选择左侧")
+            } else {
+                error.into()
+            }
+        })?;
+        anyhow::ensure!(
+            std::path::Path::new(&left).exists(),
+            "已选择的左侧路径不存在"
+        );
+        self.open = vec![left, self.compare_with_left.take().unwrap()];
+        Ok(false)
+    }
 }

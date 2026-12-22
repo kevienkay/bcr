@@ -340,6 +340,7 @@ impl SftpVfs {
                         mtime: meta.modified().unwrap_or(UNIX_EPOCH),
                         mode: None,
                         symlink: None,
+                        attributes: Default::default(),
                     },
                 );
             }

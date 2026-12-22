@@ -11,6 +11,8 @@
 
 pub mod archive;
 pub mod cab;
+#[cfg(not(feature = "legacy-egui"))]
+pub(crate) mod cloud_auth;
 pub mod dropbox;
 pub mod ftp;
 pub mod iso;
@@ -31,6 +33,10 @@ use std::time::SystemTime;
 pub trait Vfs {
     /// 人类可读描述（错误消息用）
     fn describe(&self) -> String;
+
+    fn metadata_only(&self) -> bool {
+        false
+    }
 
     /// 扫描根目录树，返回 (相对路径 -> 元数据)，BTreeMap 保证有序
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>>;
@@ -182,6 +188,9 @@ impl Vfs for LocalVfs {
 
 /// 解析路径规范为后端。非 URL 形式一律视为本地目录。
 pub fn open(spec: &str) -> io::Result<Box<dyn Vfs>> {
+    if let Some(path) = snapshot::source_path(spec) {
+        return Ok(Box::new(snapshot::Snapshot::open(path)?));
+    }
     if let Some(rest) = spec.strip_prefix("zip://") {
         let z = zip::ZipVfs::open(rest)?;
         return Ok(Box::new(z));
@@ -248,7 +257,8 @@ pub fn open(spec: &str) -> io::Result<Box<dyn Vfs>> {
 
 /// 判断是否使用了虚拟后端（用于错误提示）
 pub fn is_remote(spec: &str) -> bool {
-    spec.starts_with("zip://")
+    snapshot::source_path(spec).is_some()
+        || spec.starts_with("zip://")
         || spec.starts_with("tar://")
         || spec.starts_with("7z://")
         || spec.starts_with("cab://")
@@ -418,3 +428,4 @@ mod tests {
         );
     }
 }
+pub(crate) mod snapshot;

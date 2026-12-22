@@ -12,6 +12,14 @@ use anyhow::{ensure, Result};
 use engine::Tag;
 use std::{collections::BTreeSet, sync::Arc};
 
+#[derive(Clone, Copy)]
+pub(super) enum SyncChoice {
+    Automatic,
+    Keep,
+    CopyTo(usize),
+    Delete(usize),
+}
+
 pub struct Row {
     pub cells: Vec<String>,
     pub tag: Tag,
@@ -47,6 +55,8 @@ pub struct Data {
     pub picture: Option<Arc<Picture>>,
     pub directory: Option<compare::CompareResult>,
     pub sync: Vec<crate::sync::SyncOp>,
+    pub sync_paths: Vec<crate::sync::SyncPaths>,
+    pub(super) sync_overrides: std::collections::BTreeMap<usize, SyncChoice>,
 }
 pub(super) fn image_asset(img: image::RgbaImage) -> Result<Arc<Image>> {
     let mut bytes = std::io::Cursor::new(Vec::new());
@@ -64,16 +74,31 @@ impl Data {
         filter.folder = s.folder.clone();
         match s.kind {
             Kind::Dir => {
-                let content = s.compare_content.unwrap_or(true);
+                let content = s.compare_content.unwrap_or(true) || s.dir_text_rules;
                 let moves = s.detect_moves.unwrap_or(false);
-                let result = if s.uncached || s.folder.active() {
+                let result = if s.dir_text_rules {
+                    let [left, right] = [vfs::open(l)?, vfs::open(r)?];
+                    let mut result = compare::compare_vfs_with_cache(
+                        &*left,
+                        &*right,
+                        &filter,
+                        content,
+                        moves,
+                        s.dir_attributes,
+                        false,
+                        false,
+                        false,
+                    )?;
+                    compare_directory_text(s, [&*left, &*right], &mut result)?;
+                    result
+                } else if s.uncached || s.folder.active() || s.dir_attributes {
                     compare::compare_vfs_with_cache(
                         &*vfs::open(l)?,
                         &*vfs::open(r)?,
                         &filter,
                         content,
                         moves,
-                        false,
+                        s.dir_attributes,
                         false,
                         false,
                         false,
@@ -136,7 +161,7 @@ impl Data {
                 d.directory = Some(result);
             }
             Kind::Sync => {
-                d.sync = s.sync_plan()?;
+                (d.sync, d.sync_paths) = s.sync_preview()?;
                 d.rows = d
                     .sync
                     .iter()
@@ -187,13 +212,11 @@ impl Data {
                 d.set_merge(view);
             }
             Kind::FolderMerge => {
-                let (plan, stats) = merge3::build_merge3_plan(
-                    &*vfs::open(&s.base)?,
-                    &*vfs::open(l)?,
-                    &*vfs::open(r)?,
-                    &filter,
-                    true,
-                )?;
+                let base = s.merge_base()?;
+                let left_vfs = vfs::open(l)?;
+                let right_vfs = vfs::open(r)?;
+                let (plan, stats) =
+                    merge3::build_folder_plan(base.as_deref(), &*left_vfs, &*right_vfs, &filter)?;
                 for item in &plan {
                     let mut row = Row::new(
                         vec![
@@ -209,10 +232,7 @@ impl Data {
                     row.plan_path = Some(item.rel.clone());
                     d.rows.push(row);
                 }
-                if let (Ok(left), Ok(right)) = (
-                    vfs::open(l).and_then(|v| v.scan(&filter)),
-                    vfs::open(r).and_then(|v| v.scan(&filter)),
-                ) {
+                if let (Ok(left), Ok(right)) = (left_vfs.scan(&filter), right_vfs.scan(&filter)) {
                     for row in &mut d.rows {
                         let Some(path) = &row.plan_path else {
                             continue;
@@ -459,23 +479,173 @@ impl Data {
         }
     }
     pub fn execute(s: &Spec, plan: &[merge3::Merge3PlanItem]) -> Result<usize> {
-        let out = Path::new(&s.out);
-        ensure!(
-            !out.exists() || std::fs::read_dir(out)?.next().is_none(),
-            "请使用空输出目录"
-        );
-        std::fs::create_dir_all(out)?;
-        merge3::execute_plan(
-            &*vfs::open(&s.base)?,
-            &*vfs::open(&s.left)?,
-            &*vfs::open(&s.right)?,
-            &*vfs::open(&s.out)?,
+        let (out, side) = s.folder_output()?;
+        validate_merge_paths(&out, plan)?;
+        let base = s.merge_base()?;
+        let left = vfs::open(&s.left)?;
+        let right = vfs::open(&s.right)?;
+        if let Some(side) = side {
+            let merges = merge3::in_place_merges(base.as_deref(), &*left, &*right, plan)?;
+            let destination = vfs::LocalVfs::new(&out)?;
+            use vfs::Vfs as _;
+            for item in plan {
+                match (item.op.as_str(), item.from.as_deref()) {
+                    ("copy", Some(from)) if from != side => {
+                        let source = if from == "left" { &*left } else { &*right };
+                        if !destination.exists(&item.rel)?
+                            || !vfs::content_equal_vfs(source, &destination, &item.rel)?
+                        {
+                            write_merge_result(&out.join(&item.rel), &source.read(&item.rel)?)?;
+                        }
+                    }
+                    ("delete", _) if destination.exists(&item.rel)? => {
+                        destination.delete(&item.rel)?
+                    }
+                    _ => {}
+                }
+            }
+            for (path, bytes) in merges {
+                write_merge_result(&out.join(path), &bytes)?;
+            }
+            return Ok(0);
+        }
+        std::fs::create_dir_all(&out)?;
+        merge3::execute_folder_plan(
+            base.as_deref(),
+            &*left,
+            &*right,
+            &vfs::LocalVfs::new(&out)?,
             plan,
             similar::Algorithm::Patience,
             false,
         )
         .map_err(Into::into)
     }
+}
+
+fn write_merge_result(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无效的输出路径"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        ensure!(
+            meta.is_file() && !meta.is_symlink(),
+            "输出文件在合并期间发生变化 · {}",
+            path.display()
+        );
+        temporary.as_file().set_permissions(meta.permissions())?;
+    }
+    temporary.write_all(bytes)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+fn compare_directory_text(
+    s: &Spec,
+    sides: [&dyn vfs::Vfs; 2],
+    result: &mut compare::CompareResult,
+) -> Result<()> {
+    if sides.iter().any(|side| side.metadata_only()) {
+        return Ok(());
+    }
+    let limit = crate::encoding::env_max_bytes();
+    for entry in result
+        .entries
+        .iter_mut()
+        .filter(|entry| entry.status == FileStatus::Differ && !entry.attrs_differ)
+    {
+        let [Some(left), Some(right)] = [entry.left.as_ref(), entry.right.as_ref()] else {
+            continue;
+        };
+        if [left, right]
+            .iter()
+            .any(|meta| (limit != 0 && meta.size > limit) || meta.symlink.is_some())
+        {
+            continue;
+        }
+        let paths = [entry.side_path(0).unwrap(), entry.side_path(1).unwrap()];
+        let sources = std::array::from_fn(|side| -> Result<_> {
+            let path = paths[side];
+            let root = Path::new(s.paths()[side]);
+            if let Some(rule) = s
+                .file_format(path)
+                .filter(|rule| !rule.converter.is_empty() && root.is_dir())
+            {
+                let path = root.join(path);
+                let source = file_formats::convert(&path.to_string_lossy(), &rule.converter)?;
+                return Ok(source.file);
+            }
+            let bytes = sides[side].read(path)?;
+            ensure!(
+                limit == 0 || bytes.len() as u64 <= limit,
+                "文件超过文本大小上限"
+            );
+            Ok(crate::encoding::decode(&bytes))
+        });
+        let [Ok(left), Ok(right)] = sources else {
+            continue;
+        };
+        if left.is_binary || right.is_binary {
+            continue;
+        }
+        let model = s.compare_text_files([left.text, right.text], &[], paths)?;
+        if model.changes.is_empty() {
+            entry.status = FileStatus::Same;
+            result.stats.differ -= 1;
+            result.stats.same += 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_paths(out: &Path, plan: &[merge3::Merge3PlanItem]) -> Result<()> {
+    use std::path::Component;
+    let files = plan
+        .iter()
+        .filter(|item| item.op != "delete")
+        .map(|item| Path::new(&item.rel))
+        .collect::<BTreeSet<_>>();
+    for item in plan {
+        let path = Path::new(&item.rel);
+        ensure!(
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "无效的合并相对路径"
+        );
+        let mut previous = None;
+        for relative in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+            if previous.is_some() && item.op != "delete" {
+                ensure!(
+                    !files.contains(relative),
+                    "输出中的文件和文件夹重名 · {}",
+                    relative.display()
+                );
+            }
+            match std::fs::symlink_metadata(out.join(relative)) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.is_symlink(),
+                        "输出路径包含符号链接 · {}",
+                        relative.display()
+                    );
+                    ensure!(
+                        meta.is_dir() == previous.is_some(),
+                        "输出中的文件和文件夹重名 · {}",
+                        relative.display()
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            previous = Some(relative);
+        }
+    }
+    Ok(())
 }
 impl Row {
     fn path(&self) -> &str {

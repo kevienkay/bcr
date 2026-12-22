@@ -126,6 +126,7 @@ impl Vfs for IsoVfs {
                     mtime: SystemTime::UNIX_EPOCH,
                     mode: None,
                     symlink: None,
+                    attributes: Default::default(),
                 },
             );
         }

@@ -1,11 +1,52 @@
 use super::*;
+use crate::gui::grid::SyncChoice;
 use crate::{fsscan::Filter, sync, vfs};
 use anyhow::{bail, ensure, Result};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 struct SyncRun {
     completed: usize,
     failures: Vec<String>,
+}
+
+enum SyncAction {
+    Generated(sync::SyncOp),
+    DeleteLeft(String),
+}
+
+impl SyncChoice {
+    fn action(self, original: &sync::SyncOp, paths: &sync::SyncPaths) -> Result<SyncAction> {
+        use sync::SyncOp;
+        let file = |side: usize| {
+            paths.files[side]
+                .as_ref()
+                .map(|(path, _, _)| path.as_str())
+                .ok_or_else(|| anyhow::anyhow!("选择的一侧没有可操作的文件"))
+        };
+        let op = match self {
+            Self::Automatic => original.clone(),
+            Self::Keep => SyncOp::Skip {
+                rel: original.rel().into(),
+                reason: "保持原样",
+            },
+            Self::CopyTo(side) => {
+                let source = file(1 - side)?;
+                ensure!(!paths.blocked[side], "目标路径已与另一文件配对");
+                let target = file(side).unwrap_or(source);
+                SyncOp::Copy {
+                    rel: target.into(),
+                    src_rel: (source != target).then(|| source.into()),
+                    from_src: side == 1,
+                }
+            }
+            Self::Delete(0) => return Ok(SyncAction::DeleteLeft(file(0)?.into())),
+            Self::Delete(side) => SyncOp::Delete {
+                rel: file(side)?.into(),
+            },
+        };
+        Ok(SyncAction::Generated(op))
+    }
 }
 
 impl Spec {
@@ -21,7 +62,7 @@ impl Spec {
         Ok(std::fs::read(path)?)
     }
 
-    pub(in crate::gui) fn sync_plan(&self) -> Result<Vec<sync::SyncOp>> {
+    pub(in crate::gui) fn sync_preview(&self) -> Result<(Vec<sync::SyncOp>, Vec<sync::SyncPaths>)> {
         let [left, right] = self.paths();
         ensure!(left != right, "同步路径必须不同");
         if let (Ok(l), Ok(r)) = (
@@ -36,13 +77,12 @@ impl Spec {
         let mut filter = Filter::new(&self.includes, &self.excludes)?;
         filter.folder = self.folder.clone();
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
-        sync::build_plan(
+        sync::build_preview(
             self.sync_mode.arg(),
             self.compare_content.unwrap_or(true),
             &*left,
             &*right,
             &filter,
-            false,
         )
         .map_err(anyhow::Error::msg)
     }
@@ -50,26 +90,43 @@ impl Spec {
     fn apply_sync(
         &self,
         preview: &[sync::SyncOp],
+        paths: &[sync::SyncPaths],
         rows: &[usize],
+        overrides: &BTreeMap<usize, SyncChoice>,
         mut progress: impl FnMut(usize),
     ) -> Result<SyncRun> {
+        let (current, current_paths) = self.sync_preview()?;
         ensure!(
-            self.sync_plan()? == preview,
+            current == preview && current_paths == paths,
             "同步计划已变化，请重新预览后执行"
         );
+        let actions = rows
+            .iter()
+            .map(|&index| {
+                let choice = overrides
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(SyncChoice::Automatic);
+                choice.action(&preview[index], &paths[index])
+            })
+            .collect::<Result<Vec<_>>>()?;
         let [left, right] = self.paths();
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
         let mut run = SyncRun::default();
-        for &i in rows {
-            let op = &preview[i];
-            if matches!(
-                op,
-                sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. }
-            ) {
-                continue;
-            }
-            if let Some(error) = sync::execute_op(op, &*left, &*right) {
-                run.failures.push(format!("{} · {error}", op.describe()));
+        for action in actions {
+            let failure = match action {
+                SyncAction::Generated(
+                    sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. },
+                ) => continue,
+                SyncAction::Generated(op) => sync::execute_op(&op, &*left, &*right)
+                    .map(|error| format!("{} · {error}", op.describe())),
+                SyncAction::DeleteLeft(path) => left
+                    .delete(&path)
+                    .err()
+                    .map(|error| format!("删除左侧 {path} · {error}")),
+            };
+            if let Some(error) = failure {
+                run.failures.push(error);
             } else {
                 run.completed += 1;
             }
@@ -80,28 +137,98 @@ impl Spec {
 }
 
 impl Page {
+    pub(super) fn choose_sync_action(&mut self, choice: SyncChoice, cx: &mut Context<Self>) {
+        if self.busy || self.loading {
+            return;
+        }
+        let selected = self.sync_selection();
+        let data = &mut self.grid.data;
+        let result = (|| -> Result<()> {
+            ensure!(!selected.is_empty(), "请选中要修改的同步操作");
+            let actions = selected
+                .iter()
+                .map(|&index| choice.action(&data.sync[index], &data.sync_paths[index]))
+                .collect::<Result<Vec<_>>>()?;
+            for (index, action) in selected.into_iter().zip(actions) {
+                let row = &mut data.rows[index];
+                let (tag, description, color) = match action {
+                    SyncAction::Generated(op) => {
+                        use sync::SyncOp;
+                        let tag = match op {
+                            SyncOp::Skip { .. } => Tag::Equal,
+                            SyncOp::Delete { .. }
+                            | SyncOp::RmDir { .. }
+                            | SyncOp::Conflict { .. } => Tag::Delete,
+                            _ => Tag::Replace,
+                        };
+                        let description = if let SyncOp::Delete { rel } = &op {
+                            format!("删除右侧 {rel}")
+                        } else {
+                            op.describe()
+                        };
+                        (op.tag(), description, tag)
+                    }
+                    SyncAction::DeleteLeft(path) => ("-", format!("删除左侧 {path}"), Tag::Delete),
+                };
+                row.cells = vec![tag.into(), description];
+                row.tag = color;
+                if matches!(choice, SyncChoice::Automatic) {
+                    data.sync_overrides.remove(&index);
+                } else {
+                    data.sync_overrides.insert(index, choice);
+                }
+            }
+            Ok(())
+        })();
+        self.status = result.map_or_else(
+            |error| error.to_string(),
+            |()| format!("已手动设置 {} 项同步操作", data.sync_overrides.len()),
+        );
+        cx.notify();
+    }
+
+    fn sync_selection(&self) -> BTreeSet<usize> {
+        self.grid
+            .selected
+            .iter()
+            .filter_map(|&i| self.grid.visible.get(i).copied())
+            .filter(|&i| i < self.grid.data.sync.len())
+            .collect()
+    }
+
     pub(super) fn execute_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.loading || self.grid.data.sync.is_empty() {
             return;
         }
         let preview = self.grid.data.sync.clone();
+        let paths = self.grid.data.sync_paths.clone();
+        let overrides = self.grid.data.sync_overrides.clone();
         let rows = if self.grid.selected.is_empty() {
             (0..preview.len()).collect::<Vec<_>>()
         } else {
-            self.grid
-                .selected
-                .iter()
-                .filter_map(|&i| self.grid.visible.get(i).copied())
-                .filter(|&i| i < preview.len())
-                .collect()
+            self.sync_selection().into_iter().collect()
         };
+        let mut removals = 0;
         let rows = rows
             .into_iter()
-            .filter(|&i| {
-                !matches!(
-                    preview[i],
-                    sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. }
-                )
+            .filter(|&index| {
+                let choice = overrides
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(SyncChoice::Automatic);
+                match choice.action(&preview[index], &paths[index]) {
+                    Ok(SyncAction::Generated(
+                        sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. },
+                    )) => false,
+                    Ok(SyncAction::Generated(
+                        sync::SyncOp::Delete { .. } | sync::SyncOp::RmDir { .. },
+                    ))
+                    | Ok(SyncAction::DeleteLeft(_)) => {
+                        removals += 1;
+                        true
+                    }
+                    _ => true,
+                }
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {
@@ -109,15 +236,6 @@ impl Page {
             cx.notify();
             return;
         }
-        let removals = rows
-            .iter()
-            .filter(|&&i| {
-                matches!(
-                    preview[i],
-                    sync::SyncOp::Delete { .. } | sync::SyncOp::RmDir { .. }
-                )
-            })
-            .count();
         if !confirm(&format!(
             "{}\n{}\n{}\n执行 {} 项操作，其中删除 {removals} 项。",
             self.spec.sync_mode.label(),
@@ -134,7 +252,7 @@ impl Page {
         self.sync_failures.clear();
         self.status = "正在核对同步预览…".into();
         let mut job = cx.background_spawn(async move {
-            spec.apply_sync(&preview, &rows, |completed| {
+            spec.apply_sync(&preview, &paths, &rows, &overrides, |completed| {
                 sender.send_replace(completed);
             })
         });
@@ -204,17 +322,19 @@ impl Page {
         if let Some(data) = &self.grid.data.directory {
             let [left, right] = self.spec.paths().map(str::to_owned);
             let data = data.clone();
+            let limits = self.spec.report_details;
             self.run_disk_job(w, cx, "正在导出报告…", false, move || {
                 let body = match format.as_str() {
                     "csv" => crate::report::render_csv(&left, &right, &data),
                     "txt" => crate::report::render_txt(&left, &right, &data),
-                    _ => crate::htmlreport::render_html_opts(
+                    _ => crate::htmlreport::render_html_details(
                         &left,
                         &right,
                         &data,
                         &crate::report::fmt_mtime_pub(std::time::SystemTime::now()),
                         None,
                         true,
+                        limits,
                     ),
                 };
                 std::fs::write(&target, body)?;
@@ -230,6 +350,83 @@ impl Page {
             Err(e) => error(e),
         }
         cx.notify();
+    }
+
+    pub(super) fn configure_report(&mut self, cx: &mut Context<Self>) {
+        let value = self.option.read(cx).value();
+        let parsed = value.split_once(',').and_then(|(count, kib)| {
+            Some(crate::htmlreport::DetailLimits {
+                files: count.trim().parse().ok()?,
+                kib: kib.trim().parse().ok()?,
+            })
+        });
+        self.status = if let Some(limits) = parsed {
+            self.spec.report_details = limits;
+            let count = if limits.files == 0 {
+                tr("全部").to_owned()
+            } else {
+                limits.files.to_string()
+            };
+            format!("HTML 报告详情 · {count} 个文件 · 每侧 {} KiB", limits.kib)
+        } else {
+            tr("请输入文件数,KiB，例如 0,512").into()
+        };
+        cx.notify();
+    }
+
+    pub(super) fn print_report(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.loading || self.busy {
+            return;
+        }
+        let body = if let Some(data) = &self.grid.data.directory {
+            let [left, right] = self.spec.paths();
+            Ok(crate::report::render_txt(left, right, data))
+        } else {
+            self.report_content("txt")
+        };
+        match body {
+            Ok(body) => self.run_disk_job(w, cx, "正在打印报告…", false, move || {
+                crate::compare::print_text(&body)?;
+                Ok(tr("已发送打印任务").into())
+            }),
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn snapshot_action(
+        &mut self,
+        side: usize,
+        save: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.loading {
+            return;
+        }
+        let snapshot = rfd::FileDialog::new().add_filter("bcr", &["json"]);
+        if save {
+            let source = self.spec.paths()[side].to_owned();
+            if source.is_empty() {
+                self.status = tr("请先选择源目录").into();
+                cx.notify();
+                return;
+            }
+            if let Some(path) = snapshot
+                .set_file_name("folder.bcr-snapshot.json")
+                .save_file()
+            {
+                let (includes, excludes) = (self.spec.includes.clone(), self.spec.excludes.clone());
+                self.run_disk_job(w, cx, "正在保存快照…", false, move || {
+                    vfs::snapshot::save(&source, &path, &Filter::new(&includes, &excludes)?)?;
+                    Ok(format!("已保存快照 {}", path.display()))
+                });
+            }
+        } else if let Some(path) = snapshot.pick_file() {
+            self.set_side_path(side, format!("snapshot://{}", path.display()), w, cx);
+        }
     }
 
     fn report_content(&self, format: &str) -> Result<String> {
@@ -338,6 +535,7 @@ pub(super) enum EditGrid {
     CsvMap,
     CsvIgnore,
     CsvTolerance,
+    CsvDateTolerance,
     CsvPart(usize, usize),
     Clipboard,
 }
@@ -549,6 +747,11 @@ impl Page {
                         "容差必须为有限非负数"
                     );
                     self.spec.table_rules.tolerance = tolerance;
+                }
+                CsvDateTolerance => {
+                    self.spec.table_rules.date_tolerance_seconds = (!value.trim().is_empty())
+                        .then(|| value.trim().parse::<u64>())
+                        .transpose()?;
                 }
                 Clipboard => {
                     let cells = if row == 0 {
@@ -1360,12 +1563,62 @@ impl Page {
 }
 
 impl Page {
+    pub(super) fn pick_folder_merge_path(
+        &mut self,
+        output: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.picking {
+            return;
+        }
+        self.picking = true;
+        let response = pick(
+            true,
+            if output {
+                "选择输出目录"
+            } else {
+                "选择共同祖先"
+            },
+            cx,
+        );
+        cx.spawn_in(w, async move |owner, cx| {
+            let path = response.await;
+            let _ = owner.update_in(cx, |p, w, cx| {
+                p.picking = false;
+                if let Some(path) = path.filter(|_| !p.busy) {
+                    if output {
+                        p.spec.out = path;
+                    } else {
+                        p.spec.base = path;
+                        p.reload(w, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn execute_folder_merge(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self.grid.data.plan.as_ref().filter(|_| !self.busy) else {
             return;
         };
+        let (_, side) = match self.spec.folder_output() {
+            Ok(output) => output,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let target = if side.is_some() {
+            "覆盖输入目录"
+        } else {
+            "写入输出目录"
+        };
         if !confirm(&format!(
-            "将 {} 项操作写入空目录 {}？",
+            "将 {} 项操作应用到 {}？\n{target}",
             plan.len(),
             self.spec.out
         )) {
@@ -1375,12 +1628,12 @@ impl Page {
         let overrides = self.grid.data.folder_overrides.clone();
         self.run_disk_job(w, cx, "正在合并…", false, move || {
             let filter = Filter::new(&spec.includes, &spec.excludes)?;
-            let mut plan = crate::merge3::build_merge3_plan(
-                &*vfs::open(&spec.base)?,
+            let base = spec.merge_base()?;
+            let mut plan = crate::merge3::build_folder_plan(
+                base.as_deref(),
                 &*vfs::open(&spec.left)?,
                 &*vfs::open(&spec.right)?,
                 &filter,
-                true,
             )?
             .0;
             ensure!(plan == preview, "文件夹合并计划已变化，请重新比较");
@@ -1517,7 +1770,7 @@ impl Page {
         });
     }
 
-    fn run_disk_job(
+    pub(super) fn run_disk_job(
         &mut self,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -1545,7 +1798,7 @@ impl Page {
 
 #[cfg(test)]
 mod tests {
-    use super::Spec;
+    use super::{Spec, SyncChoice};
     use crate::sync::SyncOp;
 
     #[test]
@@ -1560,16 +1813,20 @@ mod tests {
             right: b.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let old = spec.sync_plan().unwrap();
+        let (old, paths) = spec.sync_preview().unwrap();
         std::fs::write(a.join("second"), b"x").unwrap();
-        assert!(spec.apply_sync(&old, &[0], |_| {}).is_err());
+        assert!(spec
+            .apply_sync(&old, &paths, &[0], &Default::default(), |_| {})
+            .is_err());
         assert!(!b.join("first").exists());
-        let plan = spec.sync_plan().unwrap();
+        let (plan, paths) = spec.sync_preview().unwrap();
         let target = plan
             .iter()
             .position(|p| matches!(p,SyncOp::Copy{rel,..} if rel=="second"))
             .unwrap();
-        let run = spec.apply_sync(&plan, &[target], |_| {}).unwrap();
+        let run = spec
+            .apply_sync(&plan, &paths, &[target], &Default::default(), |_| {})
+            .unwrap();
         assert_eq!(run.completed, 1);
         assert_eq!(std::fs::read(b.join("second")).unwrap(), b"x");
         assert!(!b.join("first").exists());
@@ -1596,7 +1853,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let plan = spec.sync_plan().unwrap();
+        let (plan, paths) = spec.sync_preview().unwrap();
         assert_eq!(
             plan,
             [SyncOp::Copy {
@@ -1606,7 +1863,11 @@ mod tests {
             }]
         );
         let mut progress = Vec::new();
-        let result = spec.apply_sync(&plan, &[0], |n| progress.push(n)).unwrap();
+        let result = spec
+            .apply_sync(&plan, &paths, &[0], &Default::default(), |n| {
+                progress.push(n)
+            })
+            .unwrap();
         assert_eq!(result.completed, 1);
         assert_eq!(progress, [1]);
         assert_eq!(std::fs::read(b.join("mapped.md")).unwrap(), b"updated data");
@@ -1615,10 +1876,60 @@ mod tests {
         std::fs::write(a.join("mapped.md"), b"would collide").unwrap();
         spec.folder.pairs = vec![["mapped.txt".into(), "mapped.md".into()]];
         assert_eq!(
-            spec.sync_plan().unwrap(),
+            spec.sync_preview().unwrap().0,
             [SyncOp::Conflict {
                 rel: "mapped.md".into()
             }]
         );
+    }
+
+    #[test]
+    fn sync_overrides_can_reverse_a_mapped_conflict_and_keep_other_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [left, right] = ["left", "right"].map(|name| tmp.path().join(name));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let stamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for (dir, path, bytes) in [
+            (&left, "left.txt", b"old"),
+            (&right, "right.txt", b"new"),
+            (&left, "unchanged-by-sync", b"one"),
+            (&right, "delete-right", b"two"),
+            (&left, "delete-left", b"now"),
+        ] {
+            let path = dir.join(path);
+            std::fs::write(&path, bytes).unwrap();
+            filetime::set_file_mtime(&path, stamp).unwrap();
+        }
+        let spec = Spec {
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+            sync_mode: super::SyncMode::TwoWay,
+            folder: crate::fsscan::FolderRules {
+                pairs: vec![["left.txt".into(), "right.txt".into()]],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (preview, paths) = spec.sync_preview().unwrap();
+        let index = |name| preview.iter().position(|op| op.rel() == name).unwrap();
+        let overrides = [
+            (index("right.txt"), SyncChoice::CopyTo(0)),
+            (index("unchanged-by-sync"), SyncChoice::Keep),
+            (index("delete-left"), SyncChoice::Delete(0)),
+            (index("delete-right"), SyncChoice::Delete(1)),
+        ]
+        .into();
+        let rows = (0..preview.len()).collect::<Vec<_>>();
+        let result = spec
+            .apply_sync(&preview, &paths, &rows, &overrides, |_| {})
+            .unwrap();
+        assert_eq!(result.completed, 3);
+        assert!(result.failures.is_empty());
+        assert_eq!(std::fs::read(left.join("left.txt")).unwrap(), b"new");
+        assert!(!left.join("right.txt").exists());
+        assert!(!left.join("delete-left").exists());
+        assert!(!right.join("delete-right").exists());
+        assert!(!right.join("unchanged-by-sync").exists());
     }
 }

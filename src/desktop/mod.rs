@@ -2,12 +2,15 @@
 mod document_import;
 mod edit_menu;
 mod engine;
+mod file_formats;
 mod formats;
 mod grid;
 mod importance;
 mod inspect;
 mod locale;
 mod page;
+#[cfg(windows)]
+mod registry;
 mod settings;
 mod surface;
 mod table_import;
@@ -99,6 +102,11 @@ struct Spec {
     includes: Vec<String>,
     excludes: Vec<String>,
     folder: crate::fsscan::FolderRules,
+    dir_text_rules: bool,
+    dir_attributes: bool,
+    report_details: crate::htmlreport::DetailLimits,
+    #[serde(skip)]
+    formats: std::collections::BTreeMap<String, file_formats::FileFormat>,
     member: [String; 2],
     #[serde(skip)]
     initial_text: Option<[String; 2]>,
@@ -177,6 +185,55 @@ impl Spec {
 
     fn paths(&self) -> [&str; 2] {
         [&self.left, &self.right]
+    }
+    fn merge_base(&self) -> std::io::Result<Option<Box<dyn crate::vfs::Vfs>>> {
+        (!self.base.is_empty())
+            .then(|| crate::vfs::open(&self.base))
+            .transpose()
+    }
+
+    fn folder_output(&self) -> anyhow::Result<(std::path::PathBuf, Option<&'static str>)> {
+        use anyhow::ensure;
+        ensure!(!self.out.is_empty(), "请选择合并输出目录");
+        let path = Path::new(&self.out);
+        let output = if path.exists() {
+            path.canonicalize()?
+        } else {
+            let absolute = std::path::absolute(path)?;
+            let parent = absolute.parent().unwrap();
+            parent.canonicalize()?.join(
+                absolute
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("无效的输出目录"))?,
+            )
+        };
+        let mut overwrite = None;
+        for (path, side) in [
+            (&self.left, Some("left")),
+            (&self.right, Some("right")),
+            (&self.base, None),
+        ] {
+            if path.is_empty() || crate::vfs::is_remote(path) {
+                continue;
+            }
+            let input = Path::new(path).canonicalize()?;
+            if output == input && side.is_some() {
+                ensure!(overwrite.is_none(), "左右输入目录必须不同");
+                overwrite = side;
+            } else {
+                ensure!(
+                    !output.starts_with(&input) && !input.starts_with(&output),
+                    "合并输出不得与输入目录相互包含"
+                );
+            }
+        }
+        if overwrite.is_none() && output.exists() {
+            ensure!(
+                std::fs::read_dir(&output)?.next().is_none(),
+                "请选择空目录或其中一侧作为输出"
+            );
+        }
+        Ok((output, overwrite))
     }
     fn pair(left: String, right: String) -> Self {
         let mut spec = Self {
@@ -301,16 +358,20 @@ fn command_line_specs(args: &GuiArgs) -> Vec<Spec> {
         return file_manager_specs(&args.open);
     }
     let mut s = Spec::default();
-    if let Some(m) = args.merge.as_ref().or(args.merge_dir.as_ref()) {
-        s.kind = if m.len() == 4 {
-            Kind::FolderMerge
-        } else {
-            Kind::Merge
-        };
+    if let Some(m) = &args.merge_dir {
+        let offset = usize::from(m.len() == 4);
+        s.kind = Kind::FolderMerge;
+        if offset == 1 {
+            s.base = m[0].clone();
+        }
+        s.left = m[offset].clone();
+        s.right = m[offset + 1].clone();
+        s.out = m[offset + 2].clone();
+    } else if let Some(m) = &args.merge {
+        s.kind = Kind::Merge;
         s.base = m[0].clone();
         s.left = m[1].clone();
         s.right = m[2].clone();
-        s.out = m.get(3).cloned().unwrap_or_default();
     } else if let Some(p) = &args.edit {
         s.kind = Kind::Edit;
         s.left = p.clone()
@@ -634,10 +695,7 @@ impl Desktop {
             settings.apply_defaults(&mut s);
         }
 
-        if !matches!(
-            k,
-            Kind::Edit | Kind::Patch | Kind::Merge | Kind::FolderMerge
-        ) {
+        if !matches!(k, Kind::Edit | Kind::Patch | Kind::Merge) {
             self.open(s, w, cx);
             return;
         }
@@ -649,11 +707,10 @@ impl Desktop {
             let mut paths = Vec::new();
             let titles = match k {
                 Kind::Edit | Kind::Patch => vec![k.info().0],
-                Kind::FolderMerge => vec!["选择共同祖先", "选择左侧", "选择右侧", "选择输出目录"],
                 _ => vec!["选择共同祖先", "选择左侧", "选择右侧"],
             };
             for title in &titles {
-                let Ok(prompt) = cx.update(|_, cx| pick(k == Kind::FolderMerge, title, cx)) else {
+                let Ok(prompt) = cx.update(|_, cx| pick(false, title, cx)) else {
                     return;
                 };
                 let Some(path) = prompt.await else { break };

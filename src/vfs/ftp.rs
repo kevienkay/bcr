@@ -12,9 +12,9 @@ use super::Vfs;
 use crate::fsscan::{FileMeta, Filter};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use suppaftp::list::{File, ListParser};
-use suppaftp::FtpStream;
+use suppaftp::{FtpError, FtpStream, ImplFtpStream, TlsStream};
 
 /// FTP 虚拟文件系统（每次操作建立短连接，协议简单无状态）
 pub struct FtpVfs {
@@ -34,6 +34,8 @@ enum FtpConn {
     Plain(FtpStream),
     Secure(suppaftp::RustlsFtpStream),
 }
+
+const IO_TIMEOUT: Option<Duration> = Some(Duration::from_secs(30));
 
 impl FtpConn {
     fn login(&mut self, user: &str, pass: &str) -> suppaftp::FtpResult<()> {
@@ -86,9 +88,23 @@ impl FtpConn {
     }
 
     fn put_file(&mut self, path: String, data: &mut &[u8]) -> suppaftp::FtpResult<u64> {
+        fn put<T: TlsStream>(
+            ftp: &mut ImplFtpStream<T>,
+            path: &str,
+            data: &mut &[u8],
+        ) -> suppaftp::FtpResult<u64> {
+            let mut stream = ftp.put_with_stream(path)?;
+            stream
+                .get_ref()
+                .set_write_timeout(IO_TIMEOUT)
+                .map_err(FtpError::ConnectionError)?;
+            let written = io::copy(data, &mut stream).map_err(FtpError::ConnectionError)?;
+            ftp.finalize_put_stream(stream)?;
+            Ok(written)
+        }
         match self {
-            FtpConn::Plain(f) => f.put_file(path, data),
-            FtpConn::Secure(f) => f.put_file(path, data),
+            FtpConn::Plain(f) => put(f, &path, data),
+            FtpConn::Secure(f) => put(f, &path, data),
         }
     }
 
@@ -124,11 +140,66 @@ impl FtpConn {
         }
     }
 
-    fn retr_as_buffer(&mut self, path: &str) -> suppaftp::FtpResult<std::io::Cursor<Vec<u8>>> {
+    fn binary(&mut self) -> suppaftp::FtpResult<()> {
+        use suppaftp::types::FileType;
         match self {
-            FtpConn::Plain(f) => f.retr_as_buffer(path),
-            FtpConn::Secure(f) => f.retr_as_buffer(path),
+            FtpConn::Plain(f) => f.transfer_type(FileType::Binary),
+            FtpConn::Secure(f) => f.transfer_type(FileType::Binary),
         }
+    }
+
+    fn set_timeouts(&self) -> io::Result<()> {
+        let stream = match self {
+            Self::Plain(ftp) => ftp.get_ref(),
+            Self::Secure(ftp) => ftp.get_ref(),
+        };
+        stream.set_read_timeout(IO_TIMEOUT)?;
+        stream.set_write_timeout(IO_TIMEOUT)
+    }
+
+    fn modified(&mut self, path: &str) -> Option<chrono::NaiveDateTime> {
+        match self {
+            FtpConn::Plain(f) => f.mdtm(path),
+            FtpConn::Secure(f) => f.mdtm(path),
+        }
+        .ok()
+    }
+
+    fn restart(&mut self, offset: usize) -> suppaftp::FtpResult<()> {
+        match self {
+            FtpConn::Plain(f) => f.resume_transfer(offset),
+            FtpConn::Secure(f) => f.resume_transfer(offset),
+        }
+    }
+
+    fn retr_into(&mut self, path: &str, bytes: &mut Vec<u8>) -> suppaftp::FtpResult<()> {
+        fn receive<T: TlsStream>(
+            ftp: &mut ImplFtpStream<T>,
+            path: &str,
+            bytes: &mut Vec<u8>,
+        ) -> suppaftp::FtpResult<()> {
+            let mut stream = ftp.retr_as_stream(path)?;
+            stream
+                .get_ref()
+                .set_read_timeout(IO_TIMEOUT)
+                .map_err(FtpError::ConnectionError)?;
+            stream
+                .read_to_end(bytes)
+                .map_err(FtpError::ConnectionError)?;
+            ftp.finalize_retr_stream(stream)
+        }
+        match self {
+            FtpConn::Plain(f) => receive(f, path, bytes),
+            FtpConn::Secure(f) => receive(f, path, bytes),
+        }
+    }
+}
+
+fn interrupted(error: &FtpError) -> bool {
+    match error {
+        FtpError::ConnectionError(_) => true,
+        FtpError::UnexpectedResponse(reply) => (400..500).contains(&(reply.status as u32)),
+        _ => false,
     }
 }
 
@@ -205,8 +276,10 @@ impl FtpVfs {
     fn session(&self) -> io::Result<FtpConn> {
         let mut ftp = if self.tls {
             // A6 FTPS：implicit TLS（RFC 4217，直接 TLS 握手，端口默认 990）
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let config = rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_root_certificates(roots)
                 .with_no_client_auth();
             let connector = suppaftp::RustlsConnector::from(std::sync::Arc::new(config));
             FtpConn::Secure(
@@ -232,12 +305,14 @@ impl FtpVfs {
                 })?,
             )
         };
+        ftp.set_timeouts()?;
         ftp.login(&self.user, &self.pass).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("FTP 登录失败: {e}"),
             )
         })?;
+        ftp.binary().map_err(io::Error::other)?;
         ftp.cwd(&self.root).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -245,6 +320,65 @@ impl FtpVfs {
             )
         })?;
         Ok(ftp)
+    }
+
+    fn upload(&self, target: &str, parent: &str, staging: &str, data: &[u8]) -> io::Result<()> {
+        let mut resume = false;
+        for attempt in 0..3 {
+            let mut ftp = self.session()?;
+            if attempt == 0 && parent != self.root {
+                let mut path = String::new();
+                for part in parent.split('/').filter(|part| !part.is_empty()) {
+                    path.push('/');
+                    path.push_str(part);
+                    let _ = ftp.mkdir(path.clone());
+                }
+            }
+            let offset = if resume {
+                ftp.size(staging.to_owned())
+                    .ok()
+                    .filter(|&size| size < data.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if offset != 0 && ftp.restart(offset).is_err() {
+                resume = false;
+                continue;
+            }
+            let mut remaining = &data[offset..];
+            match ftp.put_file(staging.to_owned(), &mut remaining) {
+                Ok(written)
+                    if written == (data.len() - offset) as u64
+                        && ftp
+                            .size(staging.to_owned())
+                            .is_ok_and(|size| size != data.len()) =>
+                {
+                    resume = false;
+                }
+                Ok(written) if written == (data.len() - offset) as u64 => {
+                    let result = ftp.rename(staging.to_owned(), target.to_owned());
+                    if let Err(error) = result {
+                        // Some servers reject replacing an existing file with RNTO.
+                        if !matches!(&error, FtpError::UnexpectedResponse(reply) if (500..600).contains(&(reply.status as u32)))
+                        {
+                            return Err(io::Error::other(error));
+                        }
+                        let mut whole = data;
+                        ftp.put_file(target.to_owned(), &mut whole)
+                            .map_err(io::Error::other)?;
+                        let _ = ftp.rm(staging.to_owned());
+                    }
+                    let _ = ftp.quit();
+                    return Ok(());
+                }
+                Err(error) if !interrupted(&error) || attempt == 2 => {
+                    return Err(io::Error::other(error))
+                }
+                _ => resume = true,
+            }
+        }
+        Err(io::Error::other("FTP 写入失败 · 传输不完整"))
     }
 
     /// 解析一行 LIST 输出（unix 优先，回退 dos；无法解析返回 None）
@@ -299,6 +433,7 @@ impl FtpVfs {
                         mtime: f.modified(),
                         mode: None,
                         symlink: None,
+                        attributes: Default::default(),
                     },
                 );
             }
@@ -335,19 +470,35 @@ impl Vfs for FtpVfs {
     }
 
     fn read(&self, rel: &str) -> io::Result<Vec<u8>> {
-        let mut ftp = self.session()?;
-        let r = (|| -> io::Result<Vec<u8>> {
-            let mut cursor = ftp
-                .retr_as_buffer(&join_root(&self.root, rel))
-                .map_err(|e| {
-                    io::Error::new(io::ErrorKind::NotFound, format!("FTP 读取 {rel}: {e}"))
-                })?;
-            let mut buf = Vec::new();
-            cursor.read_to_end(&mut buf)?;
-            Ok(buf)
-        })();
-        let _ = ftp.quit();
-        r
+        let path = join_root(&self.root, rel);
+        let mut bytes = Vec::new();
+        let mut previous = None;
+        let mut resume = true;
+        for attempt in 0..3 {
+            let mut ftp = self.session()?;
+            let size = ftp.size(path.clone()).ok();
+            let identity = size.zip(ftp.modified(&path));
+            if !resume || identity.is_none() || identity != previous || size == Some(bytes.len()) {
+                bytes.clear();
+            }
+            previous = identity;
+            if !bytes.is_empty() && ftp.restart(bytes.len()).is_err() {
+                bytes.clear();
+                resume = false;
+                continue;
+            }
+            match ftp.retr_into(&path, &mut bytes) {
+                Ok(()) if size.is_none_or(|size| size == bytes.len()) => {
+                    let _ = ftp.quit();
+                    return Ok(bytes);
+                }
+                Err(error) if !interrupted(&error) || attempt == 2 => {
+                    return Err(io::Error::other(format!("FTP 读取 {rel}: {error}")));
+                }
+                _ => {}
+            }
+        }
+        Err(io::Error::other(format!("FTP 读取 {rel}: 传输不完整")))
     }
 
     fn hash(&self, rel: &str) -> io::Result<blake3::Hash> {
@@ -369,31 +520,23 @@ impl Vfs for FtpVfs {
     }
 
     fn write(&self, rel: &str, data: &[u8]) -> io::Result<()> {
-        let mut ftp = self.session()?;
-        let r = (|| -> io::Result<()> {
-            // 逐级创建父目录
-            let abs = join_root(&self.root, rel);
-            let parent = abs.rsplit_once('/').map(|(p, _)| p.to_string());
-            if let Some(p) = parent {
-                if !p.is_empty() && p != self.root {
-                    let mut cur = String::new();
-                    for seg in p.split('/') {
-                        if seg.is_empty() {
-                            continue;
-                        }
-                        cur.push('/');
-                        cur.push_str(seg);
-                        let _ = ftp.mkdir(cur.clone()); // 已存在则忽略错误
-                    }
-                }
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ring::rand::{SecureRandom, SystemRandom};
+        let path = join_root(&self.root, rel);
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let mut nonce = [0; 12];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| io::Error::other("无法生成 FTP 临时名称"))?;
+        let staging = format!("{parent}/.bcr-upload-{}", URL_SAFE_NO_PAD.encode(nonce));
+        let result = self.upload(&path, parent, &staging, data);
+        if result.is_err() {
+            if let Ok(mut ftp) = self.session() {
+                let _ = ftp.rm(staging);
+                let _ = ftp.quit();
             }
-            let mut data = data;
-            ftp.put_file(abs, &mut data)
-                .map_err(|e| io::Error::other(format!("FTP 写入 {rel}: {e}")))?;
-            Ok(())
-        })();
-        let _ = ftp.quit();
-        r
+        }
+        result
     }
 
     fn delete(&self, rel: &str) -> io::Result<()> {

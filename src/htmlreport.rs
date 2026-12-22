@@ -6,6 +6,22 @@
 use crate::compare::{CompareResult, FileEntry, FileStatus};
 use std::{fmt::Write, io::Read, path::Path, time::Duration};
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct DetailLimits {
+    pub files: usize,
+    pub kib: u64,
+}
+
+impl Default for DetailLimits {
+    fn default() -> Self {
+        Self {
+            files: 100,
+            kib: 128,
+        }
+    }
+}
+
 /// 把对比结果渲染为自包含 HTML 字符串
 pub fn render_html(
     left_label: &str,
@@ -28,9 +44,29 @@ pub fn render_html_opts(
     template: Option<&str>,
     link_files: bool,
 ) -> String {
+    render_html_details(
+        left_label,
+        right_label,
+        result,
+        generated_at,
+        template,
+        link_files,
+        DetailLimits::default(),
+    )
+}
+
+pub(crate) fn render_html_details(
+    left_label: &str,
+    right_label: &str,
+    result: &CompareResult,
+    generated_at: &str,
+    template: Option<&str>,
+    link_files: bool,
+    limits: DetailLimits,
+) -> String {
     let st = result.stats;
     let mut details = String::new();
-    let mut remaining = 100;
+    let mut remaining = (limits.files > 0).then_some(limits.files);
     let rows: String = result
         .entries
         .iter()
@@ -58,11 +94,11 @@ pub fn render_html_opts(
                 let _ = write!(details, "<section id=\"{anchor}\"><h3>{desc}</h3><p>[{letter}] {size} <a href=\"#summary\">返回摘要</a></p>");
                 let body = if e.status == FileStatus::Moved {
                     "文件内容相同。".into()
-                } else if remaining == 0 {
+                } else if remaining == Some(0) {
                     "超出文件内容导出数量上限。".into()
                 } else {
-                    remaining -= 1;
-                    file_detail([left_label, right_label], e)
+                    if let Some(remaining) = &mut remaining { *remaining -= 1; }
+                    file_detail([left_label, right_label], e, limits.kib.saturating_mul(1024))
                 };
                 let _ = writeln!(details, "<pre>{}</pre></section>", escape(&body));
                 format!("<a href=\"#{anchor}\">{desc}</a>")
@@ -173,26 +209,25 @@ fn display_root(path: &str) -> String {
     escape(path)
 }
 
-fn file_detail(roots: [&str; 2], entry: &FileEntry) -> String {
-    const MAX_BYTES: u64 = 128 * 1024;
+fn file_detail(roots: [&str; 2], entry: &FileEntry, max_bytes: u64) -> String {
     let texts = [0, 1].map(|side| {
         let Some(rel) = entry.side_path(side) else {
             return Ok(String::new());
         };
-        if roots[side].contains("://") {
+        if crate::vfs::is_remote(roots[side]) {
             return Err("此来源仅导出文件元数据。");
         }
         let path = Path::new(roots[side]).join(rel);
         let metadata = std::fs::symlink_metadata(&path).map_err(|_| "无法读取文件。")?;
-        if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        if !metadata.is_file() || metadata.len() > max_bytes {
             return Err("此类型或大小的文件仅导出元数据。");
         }
         let file = std::fs::File::open(path).map_err(|_| "无法读取文件。")?;
         let mut bytes = Vec::new();
-        file.take(MAX_BYTES + 1)
+        file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| "无法读取文件。")?;
-        if bytes.len() as u64 > MAX_BYTES {
+        if bytes.len() as u64 > max_bytes {
             return Err("此大小的文件仅导出元数据。");
         }
         let decoded = crate::encoding::decode(&bytes);
@@ -263,6 +298,7 @@ mod tests {
             mtime: UNIX_EPOCH,
             mode: None,
             symlink: None,
+            attributes: Default::default(),
         }
     }
 

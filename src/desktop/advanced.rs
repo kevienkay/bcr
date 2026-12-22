@@ -102,10 +102,11 @@ impl Page {
                 } else {
                     vec![("从此比较创建同步会话", None)]
                 };
+                let directory = command.clone();
                 bar = bar.child(chip("directory-options", "文件夹操作", cx).dropdown_menu(
                     move |mut menu, _, _| {
                         for &(label, mode) in &defs {
-                            let page = command.clone();
+                            let page = directory.clone();
                             menu =
                                 menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                                     let _ = page.update(cx, |p, cx| {
@@ -135,7 +136,7 @@ impl Page {
                         .into_iter()
                         .enumerate()
                         {
-                            let page = command.clone();
+                            let page = directory.clone();
                             menu =
                                 menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                                     let _ = page.update(cx, |p, cx| {
@@ -173,6 +174,21 @@ impl Page {
                                 }));
                         }
                         if kind == Kind::Dir {
+                            for (label, side, save) in [
+                                ("打开左侧目录快照…", 0, false),
+                                ("打开右侧目录快照…", 1, false),
+                                ("保存左侧目录快照…", 0, true),
+                                ("保存右侧目录快照…", 1, true),
+                            ] {
+                                let page = directory.clone();
+                                menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                    move |_, w, cx| {
+                                        let _ = page.update(cx, |p, cx| {
+                                            p.snapshot_action(side, save, w, cx)
+                                        });
+                                    },
+                                ));
+                            }
                             for (i, label) in [
                                 "后退",
                                 "前进",
@@ -184,7 +200,7 @@ impl Page {
                             .into_iter()
                             .enumerate()
                             {
-                                let page = command.clone();
+                                let page = directory.clone();
                                 menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
                                     move |_, w, cx| {
                                         let _ = page.update(cx, |p, cx| {
@@ -202,6 +218,28 @@ impl Page {
                     },
                 ));
                 if kind == Kind::Sync {
+                    use super::super::grid::SyncChoice;
+                    bar = bar.child(chip("sync-action", "修改选中项", cx).dropdown_menu(
+                        move |mut menu, _, _| {
+                            for (label, choice) in [
+                                ("保持原样", SyncChoice::Keep),
+                                ("复制到左侧", SyncChoice::CopyTo(0)),
+                                ("复制到右侧", SyncChoice::CopyTo(1)),
+                                ("删除左侧", SyncChoice::Delete(0)),
+                                ("删除右侧", SyncChoice::Delete(1)),
+                                ("恢复自动计划", SyncChoice::Automatic),
+                            ] {
+                                let page = command.clone();
+                                menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                    move |_, _, cx| {
+                                        let _ = page
+                                            .update(cx, |p, cx| p.choose_sync_action(choice, cx));
+                                    },
+                                ));
+                            }
+                            menu
+                        },
+                    ));
                     bar = bar.child(
                         chip("execute-sync", "执行同步…", cx)
                             .on_click(cx.listener(|p, _, w, cx| p.execute_sync(w, cx))),
@@ -284,6 +322,7 @@ impl Page {
                         ("应用列映射（左列名=右列名）", EditGrid::CsvMap),
                         ("应用忽略列（以逗号分隔）", EditGrid::CsvIgnore),
                         ("应用数值容差", EditGrid::CsvTolerance),
+                        ("应用日期容差（秒）", EditGrid::CsvDateTolerance),
                         ("修改单元格（列号=内容）", EditGrid::SetCell),
                         ("插入行", EditGrid::InsertRow),
                         ("删除选中行", EditGrid::DeleteRow),
@@ -320,6 +359,7 @@ impl Page {
                                             | EditGrid::CsvMap
                                             | EditGrid::CsvIgnore
                                             | EditGrid::CsvTolerance
+                                            | EditGrid::CsvDateTolerance
                                             | EditGrid::Clipboard
                                     )
                             })
@@ -433,8 +473,16 @@ impl Page {
             }
             _ => {}
         }
-        bar.child(
-            chip("report", "导出报告…", cx).on_click(cx.listener(|p, _, w, cx| p.report(w, cx))),
+        bar.when(kind == Kind::Dir, |bar| {
+            bar.child(
+                chip("report-limits", "设置 HTML 详情（文件数,KiB）", cx)
+                    .on_click(cx.listener(|p, _, _, cx| p.configure_report(cx))),
+            )
+        })
+        .child(chip("report", "导出报告…", cx).on_click(cx.listener(|p, _, w, cx| p.report(w, cx))))
+        .child(
+            chip("print-report", "打印报告…", cx)
+                .on_click(cx.listener(|p, _, w, cx| p.print_report(w, cx))),
         )
     }
 }

@@ -11,6 +11,10 @@ pub(super) enum Format {
 
 impl Format {
     fn from_path(path: &str) -> Option<Self> {
+        #[cfg(windows)]
+        if path.starts_with(super::registry::SCHEME) {
+            return Some(Self::Registry);
+        }
         match ext(path).as_str() {
             "reg" => Some(Self::Registry),
             "exe" | "dll" => Some(Self::Pe),

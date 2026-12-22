@@ -17,6 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 凭证来源：BCR_ONEDRIVE_TOKEN 环境变量优先，其次 ~/.bcr-cloud.toml
 fn token() -> Option<String> {
+    #[cfg(not(feature = "legacy-egui"))]
+    if let Some(token) = super::cloud_auth::token(super::cloud_auth::Provider::OneDrive) {
+        return Some(token);
+    }
     if let Ok(t) = std::env::var("BCR_ONEDRIVE_TOKEN") {
         if !t.is_empty() {
             return Some(t);
@@ -64,13 +68,15 @@ struct GraphItem {
 #[derive(Deserialize)]
 struct ChildrenResp {
     value: Vec<GraphItem>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
 }
 
 /// OneDrive 虚拟文件系统
 pub struct OneDriveVfs {
     desc: String,
     client: Client,
-    /// Graph 根路径（`root:/path:` 形式，尾冒号）
+    /// Relative path below the drive root.
     root: String,
 }
 
@@ -87,13 +93,7 @@ impl OneDriveVfs {
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
             .map_err(|e| io::Error::other(format!("HTTP 客户端构建失败: {e}")))?;
-        // 路径规范化：去掉首尾斜杠 → `root:/path:`
-        let path = rest.trim_matches('/');
-        let root = if path.is_empty() {
-            "root:".to_string()
-        } else {
-            format!("root:/{}:", path)
-        };
+        let root = rest.trim_matches('/').to_owned();
         Ok(OneDriveVfs {
             desc: format!("onedrive://{}", rest),
             client,
@@ -101,80 +101,80 @@ impl OneDriveVfs {
         })
     }
 
-    /// Graph 资源 URL（冒号语法）
     fn item_url(&self, rel: &str) -> String {
-        if rel.is_empty() {
-            format!("https://graph.microsoft.com/v1.0/me/drive/{}", self.root)
+        const ROOT: &str = "https://graph.microsoft.com/v1.0/me/drive/root";
+        let path = self
+            .root
+            .split('/')
+            .chain(rel.split('/'))
+            .filter(|part| !part.is_empty())
+            .map(crate::vfs::webdav::encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        if path.is_empty() {
+            ROOT.into()
         } else {
-            format!(
-                "https://graph.microsoft.com/v1.0/me/drive/{}{}",
-                self.root,
-                rel.split('/').collect::<Vec<_>>().join("/")
-            )
+            format!("{ROOT}:/{path}:")
         }
     }
 
-    /// 读取目录（children）
-    fn list_dir(&self, url: &str) -> io::Result<Vec<GraphItem>> {
-        let resp = self
-            .client
-            .get(format!("{}/children", url.trim_end_matches(':')))
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", token().unwrap_or_default()),
-            )
-            .send()
-            .map_err(|e| io::Error::other(format!("Graph 请求失败: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(io::Error::other(format!(
-                "Graph {} HTTP {}",
-                url,
-                resp.status()
-            )));
+    fn list_dir(&self, rel: &str) -> io::Result<Vec<GraphItem>> {
+        let mut url = reqwest::Url::parse(&format!("{}/children", self.item_url(rel)))
+            .map_err(io::Error::other)?;
+        let mut items = Vec::new();
+        loop {
+            let resp = self
+                .client
+                .get(url)
+                .header(
+                    AUTHORIZATION,
+                    format!("Bearer {}", token().unwrap_or_default()),
+                )
+                .send()
+                .map_err(io::Error::other)?;
+            if !resp.status().is_success() {
+                return Err(io::Error::other(format!(
+                    "Graph children HTTP {}",
+                    resp.status()
+                )));
+            }
+            let page: ChildrenResp =
+                serde_json::from_slice(&resp.bytes().map_err(io::Error::other)?)
+                    .map_err(io::Error::other)?;
+            items.extend(page.value);
+            let Some(next) = page.next else {
+                return Ok(items);
+            };
+            url = reqwest::Url::parse(&next).map_err(io::Error::other)?;
+            if url.scheme() != "https"
+                || url.host_str() != Some("graph.microsoft.com")
+                || url.port_or_known_default() != Some(443)
+            {
+                return Err(io::Error::other("Graph 返回了无效分页地址"));
+            }
         }
-        let bytes = resp
-            .bytes()
-            .map_err(|e| io::Error::other(format!("Graph 响应读取失败: {e}")))?;
-        let body: ChildrenResp = serde_json::from_slice(&bytes)
-            .map_err(|e| io::Error::other(format!("Graph 响应解析失败: {e}")))?;
-        Ok(body.value)
     }
 
-    /// 递归扫描
     fn scan_rec(
         &self,
-        url: &str,
-        root: &str,
+        prefix: &str,
         filter: &Filter,
         out: &mut BTreeMap<String, FileMeta>,
     ) -> io::Result<()> {
-        let items = self.list_dir(url)?;
-        for item in items {
+        for item in self.list_dir(prefix)? {
             if item.name.is_empty() {
                 continue;
             }
-            let rel = if url == root {
-                item.name.clone()
+            let rel = if prefix.is_empty() {
+                item.name
             } else {
-                format!(
-                    "{}/{}",
-                    url.trim_start_matches(root)
-                        .trim_start_matches(":/")
-                        .trim_start_matches('/'),
-                    item.name
-                )
+                format!("{prefix}/{}", item.name)
             };
-            let rel = rel
-                .trim_start_matches(":/")
-                .trim_start_matches('/')
-                .to_string();
             if item.folder.is_some() {
                 if filter.is_excluded(&rel) || filter.is_excluded(&format!("{rel}/")) {
                     continue;
                 }
-                // 目录 URL：root:/dir: 形式
-                let dir_url = format!("{}:{}", url.trim_end_matches(':'), rel);
-                self.scan_rec(&dir_url, root, filter, out)?;
+                self.scan_rec(&rel, filter, out)?;
             } else if filter.accept(&rel) {
                 out.insert(
                     rel,
@@ -183,6 +183,7 @@ impl OneDriveVfs {
                         mtime: parse_graph_date(item.last_modified.as_deref()),
                         mode: None,
                         symlink: None,
+                        attributes: Default::default(),
                     },
                 );
             }
@@ -242,14 +243,23 @@ impl Vfs for OneDriveVfs {
         self.desc.clone()
     }
 
+    fn child_dirs(&self) -> io::Result<Vec<String>> {
+        Ok(self
+            .list_dir("")?
+            .into_iter()
+            .filter(|item| item.folder.is_some())
+            .map(|item| item.name)
+            .collect())
+    }
+
     fn scan(&self, filter: &Filter) -> io::Result<BTreeMap<String, FileMeta>> {
         let mut map = BTreeMap::new();
-        self.scan_rec(&self.root, &self.root, filter, &mut map)?;
+        self.scan_rec("", filter, &mut map)?;
         Ok(map)
     }
 
     fn read(&self, rel: &str) -> io::Result<Vec<u8>> {
-        let url = format!("{}/content", self.item_url(rel).trim_end_matches(':'));
+        let url = format!("{}/content", self.item_url(rel));
         let resp = self
             .client
             .get(&url)
@@ -290,7 +300,7 @@ impl Vfs for OneDriveVfs {
     }
 
     fn write(&self, rel: &str, data: &[u8]) -> io::Result<()> {
-        let url = format!("{}/content", self.item_url(rel).trim_end_matches(':'));
+        let url = format!("{}/content", self.item_url(rel));
         let resp = self
             .client
             .put(&url)
@@ -361,7 +371,7 @@ mod tests {
         let v = OneDriveVfs {
             desc: "onedrive://".into(),
             client: Client::new(),
-            root: "root:/docs:".into(),
+            root: "docs".into(),
         };
         assert_eq!(
             v.item_url(""),
@@ -369,11 +379,11 @@ mod tests {
         );
         assert_eq!(
             v.item_url("a.txt"),
-            "https://graph.microsoft.com/v1.0/me/drive/root:/docs:a.txt"
+            "https://graph.microsoft.com/v1.0/me/drive/root:/docs/a.txt:"
         );
         assert_eq!(
             v.item_url("sub/b.txt"),
-            "https://graph.microsoft.com/v1.0/me/drive/root:/docs:sub/b.txt"
+            "https://graph.microsoft.com/v1.0/me/drive/root:/docs/sub/b.txt:"
         );
     }
 

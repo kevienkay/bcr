@@ -2644,6 +2644,7 @@ mod p2_tests {
             mtime: SystemTime::now(),
             mode: Some(0o755),
             symlink: None,
+            attributes: Default::default(),
         };
         let p = std::path::Path::new("/definitely/not/here");
         assert_eq!(attr_text(Some(&meta), p), "rwxr-xr-x");
@@ -2659,6 +2660,7 @@ mod p2_tests {
             mtime: SystemTime::now(),
             mode: None,
             symlink: None,
+            attributes: Default::default(),
         };
         let missing = std::path::Path::new("/definitely/not/here/at/all");
         assert_eq!(attr_text(Some(&meta), missing), "");

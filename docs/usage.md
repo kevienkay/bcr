@@ -124,7 +124,19 @@ token = "YOUR_ONEDRIVE_ACCESS_TOKEN"
 token = "YOUR_DROPBOX_ACCESS_TOKEN"
 ```
 
+在默认桌面版的“远程…”可直接发起 OneDrive 或 Dropbox 登录。启动前设置 `BCR_ONEDRIVE_CLIENT_ID` 或 `BCR_DROPBOX_CLIENT_ID`，并在相应的公开客户端应用中登记回调 `http://127.0.0.1:53682/bcr-oauth`。OneDrive 使用委托权限 `Files.ReadWrite`，Dropbox 使用 `files.metadata.read`、`files.content.read` 和 `files.content.write`。应用注册及与账号授权有关的配置见 [Microsoft 文档](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) 和 [Dropbox 文档](https://docs.dropboxapi.com/dropbox-api/docs/oauth)。
+
 ISO 需要外部 `7z` 或 `bsdtar`，SVN 需要 `svn`。tar.bz2、CAB、ISO、SVN 只读；归档的内存占用、mtime 和主机校验行为见 [使用限制](limitations.md)。
+
+## 目录快照与报告
+
+```bash
+bcr snapshot backup/ -o before.bcr-snapshot.json
+bcr compare before.bcr-snapshot.json backup/ --compare-attrs
+bcr compare old/ new/ --html report.html --report-link-files --report-detail-files 0 --report-detail-kib 512
+```
+
+快照保存文件名、大小、修改时间和可用的文件属性，可作为文件夹比较的一侧。使用其他文件名时，在比较路径前加 `snapshot://`。报告的 `--report-detail-files 0` 会尝试为全部差异文件添加文本详情。
 
 ## Git 集成
 

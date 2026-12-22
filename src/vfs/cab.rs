@@ -66,6 +66,7 @@ impl Vfs for CabVfs {
                     mtime: SystemTime::UNIX_EPOCH,
                     mode: None,
                     symlink: None,
+                    attributes: Default::default(),
                 },
             );
         }
