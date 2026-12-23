@@ -92,6 +92,7 @@ impl Page {
         if self.dirty() {
             return;
         }
+        self.spec.folder_review = None;
         std::mem::swap(&mut self.spec.left, &mut self.spec.right);
         self.spec.member.swap(0, 1);
         self.spec.table_parts.swap(0, 1);
@@ -374,6 +375,9 @@ impl Page {
                             ),
                         ]
                         .into_iter()
+                        .filter(|(_, _, _, res)| {
+                            *res != Resolution::Base || !self.spec.base.is_empty()
+                        })
                         .map(|(id, name, label, res)| {
                             tool(
                                 id,
@@ -623,7 +627,7 @@ impl Page {
                                         )
                                     })
                                     .on_click(cx.listener(move |this, _, w, cx| {
-                                        if !matches!(k, Kind::Merge | Kind::Patch) {
+                                        if k != Kind::Patch {
                                             this.pick_side(side, w, cx)
                                         }
                                     })),
@@ -934,7 +938,7 @@ impl Page {
                                         .w_full()
                                         .bordered(false)
                                         .text_size(px(14.))
-                                        .readonly(!self.editable() || self.locked)
+                                        .readonly(!self.editable() || self.locked || self.busy)
                                         .aria_label(tr(if side == 0 {
                                             "左侧"
                                         } else {
@@ -1043,7 +1047,10 @@ impl Page {
                         format!("基准 · {}", self.spec.base),
                         "右侧".into(),
                     ]
-                    .map(|s| div().flex_1().truncate().px_3().child(s)),
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 1 || !self.spec.base.is_empty())
+                    .map(|(_, s)| div().flex_1().truncate().px_3().child(s)),
                 ),
             )
         }
@@ -1083,6 +1090,13 @@ impl Page {
             Tag::Insert => 0x27996a,
             Tag::Replace => 0xd79d30,
         };
+        let two_way_merge = self.spec.kind == Kind::Merge && self.spec.base.is_empty();
+        let columns = if two_way_merge { 2 } else { r.cells.len() };
+        let cells = r
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(side, _)| !two_way_merge || *side != 1);
         let row = div()
             .id(("row", i))
             .test_support()
@@ -1095,13 +1109,13 @@ impl Page {
             .when(r.tag != Tag::Equal, |d| d.bg(rgb(color).opacity(0.14)))
             .when(selected, |d| d.bg(rgb(0x2479db)).text_color(rgb(0xffffff)))
             .when(!selected, |d| d.hover(|d| d.bg(t.accent)))
-            .children(r.cells.iter().enumerate().map(|(side, s)| {
+            .children(cells.map(|(side, s)| {
                 let mut d = div()
                     .flex()
                     .h_full()
                     .items_center()
                     .gap_2()
-                    .w(relative(1.0 / r.cells.len() as f32))
+                    .w(relative(1.0 / columns as f32))
                     .min_w_0()
                     .overflow_hidden()
                     .px_3()
@@ -1215,12 +1229,24 @@ impl Page {
                     if let Some(g) = &r.group {
                         d = d
                             .child(
-                                icon(if self.grid.collapsed.contains(g) {
-                                    "chevron-right"
-                                } else {
-                                    "chevron-down"
-                                })
-                                .size(px(12.)),
+                                div()
+                                    .id(("toggle-directory", side * self.grid.visible.len() + i))
+                                    .cursor_pointer()
+                                    .child(
+                                        icon(if self.grid.collapsed.contains(g) {
+                                            "chevron-right"
+                                        } else {
+                                            "chevron-down"
+                                        })
+                                        .size(px(12.)),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |p, _, w, cx| {
+                                            cx.stop_propagation();
+                                            p.open_row(i, w, cx);
+                                        }),
+                                    ),
                             )
                             .child(icon("folder").text_color(rgb(0xd6993c)))
                     } else {
@@ -1261,10 +1287,15 @@ impl Page {
                     this.cell = None;
                     this.selected_cell = None;
                     if matches!(this.spec.kind, Kind::Csv | Kind::Hex | Kind::Merge) {
-                        let columns = if this.spec.kind == Kind::Merge { 3 } else { 2 };
+                        let merge = this.spec.kind == Kind::Merge;
+                        let three_way = merge && !this.spec.base.is_empty();
+                        let columns = if three_way { 3 } else { 2 };
                         this.side = ((e.position.x / (w.viewport_size().width / columns as f32))
                             as usize)
                             .min(columns - 1);
+                        if merge && !three_way {
+                            this.side *= 2;
+                        }
                     }
                     let m = e.modifiers;
                     this.grid.select(i, m.shift, m.control || m.platform);
@@ -1275,8 +1306,7 @@ impl Page {
                         cx.notify();
                         return;
                     }
-                    let index = this.grid.visible[i];
-                    if e.click_count == 2 || this.grid.data.rows[index].group.is_some() {
+                    if e.click_count == 2 {
                         this.open_row(i, w, cx)
                     }
                     cx.notify()
@@ -1491,6 +1521,22 @@ impl Render for Page {
                     )
                 },
             )
+            .when(self.spec.folder_review.is_some(), |d| {
+                d.on_action(cx.listener(|p, _: &PreviousDifferenceFile, w, cx| {
+                    p.review_file(false, None, w, cx)
+                }))
+                .on_action(
+                    cx.listener(|p, _: &NextDifferenceFile, w, cx| {
+                        p.review_file(true, None, w, cx)
+                    }),
+                )
+                .on_action(cx.listener(|p, _: &CopyFileLeftAndNext, w, cx| {
+                    p.review_file(true, Some(0), w, cx)
+                }))
+                .on_action(cx.listener(|p, _: &CopyFileRightAndNext, w, cx| {
+                    p.review_file(true, Some(1), w, cx)
+                }))
+            })
             .when(self.can_copy(), |d| {
                 d.on_action(cx.listener(|this, _: &CopyLeft, w, cx| this.transfer(0, w, cx)))
                     .on_action(cx.listener(|this, _: &CopyRight, w, cx| this.transfer(1, w, cx)))
@@ -1537,6 +1583,40 @@ impl Render for Page {
                     .on_action(cx.listener(|p, _: &ToggleSyntax, w, cx| p.text_operation(9, w, cx)))
             })
             .child(self.toolbar(cx))
+            .when(self.spec.kind == Kind::Merge, |d| {
+                let base = if self.spec.base.is_empty() {
+                    tr("添加共同祖先…").to_owned()
+                } else {
+                    format!("{} · {}", tr("共同祖先"), self.spec.base)
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .child(
+                            Button::new("text-merge-base")
+                                .small()
+                                .label(base)
+                                .disabled(self.busy || self.loading || self.picking)
+                                .on_click(cx.listener(|p, _, w, cx| p.pick_side(2, w, cx))),
+                        )
+                        .when(!self.spec.base.is_empty(), |d| {
+                            d.child(
+                                Button::new("text-merge-remove-base")
+                                    .small()
+                                    .ghost()
+                                    .label(tr("移除共同祖先"))
+                                    .disabled(self.dirty() || self.loading || self.picking)
+                                    .on_click(cx.listener(|p, _, w, cx| {
+                                        p.spec.base.clear();
+                                        p.reload(w, cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
             .when(self.spec.kind == Kind::FolderMerge, |d| {
                 let base = if self.spec.base.is_empty() {
                     tr("添加共同祖先…").to_owned()

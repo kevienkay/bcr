@@ -28,6 +28,18 @@ pub struct Row {
     pub plan_path: Option<String>,
 }
 impl Row {
+    fn matches_filter(&self, filter: usize, query: &str) -> bool {
+        let matches_tag = match filter {
+            1 => self.tag != Tag::Equal,
+            2 => self.tag == Tag::Equal,
+            3 => self.tag == Tag::Delete,
+            4 => self.tag == Tag::Insert,
+            _ => true,
+        };
+        matches_tag
+            && (query.is_empty() || self.cells.iter().any(|s| s.to_lowercase().contains(query)))
+    }
+
     pub fn new(cells: Vec<String>, tag: Tag) -> Self {
         Self {
             cells,
@@ -208,7 +220,11 @@ impl Data {
                     .into(),
                     original.ends_with('\n'),
                 ));
-                let view = mergeview::build_merge_view(&b.file.text, &l.file.text, &r.file.text);
+                let view = if s.base.is_empty() {
+                    mergeview::build_two_way_merge(&l.file.text, &r.file.text)
+                } else {
+                    mergeview::build_merge_view(&b.file.text, &l.file.text, &r.file.text)
+                };
                 d.set_merge(view);
             }
             Kind::FolderMerge => {
@@ -763,16 +779,7 @@ impl Grid {
             if r.group.is_some() {
                 continue;
             }
-            if !match filter {
-                1 => r.tag != Tag::Equal,
-                2 => r.tag == Tag::Equal,
-                3 => r.tag == Tag::Delete,
-                4 => r.tag == Tag::Insert,
-                _ => true,
-            } {
-                continue;
-            }
-            if !q.is_empty() && !r.cells.iter().any(|s| s.to_lowercase().contains(&q)) {
+            if !r.matches_filter(filter, &q) {
                 continue;
             }
             let path = r.path();
@@ -929,99 +936,141 @@ impl Grid {
         self.data.merge_summary();
         true
     }
-    pub fn copy(&self, s: &Spec, to: usize) -> Result<usize> {
-        let paths = s.paths();
-        let selected = self
-            .selected
+    pub fn difference_file(&self, current: &str, forward: bool) -> Option<&FileEntry> {
+        let ascending = forward != self.reverse;
+        let candidates = self
+            .visible
             .iter()
-            .filter_map(|&i| self.data.rows[self.visible[i]].file.as_ref())
-            .filter_map(|file| {
-                let source = file.side_path(1 - to)?;
-                let paired = file.paired_right.as_ref().and_then(|_| file.side_path(to));
-                Some((
-                    source,
-                    paired.unwrap_or(source),
-                    file.side_path(to).is_some(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        ensure!(!selected.is_empty(), "请选中源侧存在的文件");
-        if paths.iter().any(|p| vfs::is_remote(p)) {
-            let (from, dest) = (vfs::open(paths[1 - to])?, vfs::open(paths[to])?);
-            ensure!(from.describe() != dest.describe(), "两侧目录相同");
-            for &(_, target, matched) in &selected {
-                ensure!(
-                    !s.folder.active() || matched || !dest.exists(target)?,
-                    "目标路径已被其他文件配对占用：{target}"
-                );
-            }
-            if !confirm(&format!(
-                "复制 {} 个文件到 {}？目标文件将被覆盖。",
-                selected.len(),
-                paths[to]
-            )) {
-                return Ok(0);
-            }
-            for &(source, target, _) in &selected {
-                if source == target {
-                    from.copy_to(source, &*dest)?;
-                } else {
-                    dest.write(target, &from.read(source)?)?;
-                }
-            }
-            return Ok(selected.len());
+            .filter_map(|&i| self.data.rows[i].file.as_ref())
+            .filter(|file| {
+                file.status != FileStatus::Same
+                    && if ascending {
+                        file.rel.as_str() > current
+                    } else {
+                        file.rel.as_str() < current
+                    }
+            });
+        if forward {
+            candidates.into_iter().next()
+        } else {
+            candidates.into_iter().next_back()
         }
-        let from = Path::new(paths[1 - to]).canonicalize()?;
-        let dest = Path::new(paths[to]).canonicalize()?;
-        ensure!(from != dest, "两侧目录相同");
-        let mut files = vec![];
-        for (source, target, matched) in selected {
-            let src = from.join(source);
-            let dst = dest.join(target);
+    }
+
+    pub fn selected_files(&self, side: usize, filter: usize, query: &str) -> Vec<FileEntry> {
+        let selected: BTreeSet<_> = self.selected.iter().map(|&i| self.visible[i]).collect();
+        let groups: BTreeSet<_> = selected
+            .iter()
+            .filter_map(|&i| self.data.rows[i].group.as_deref())
+            .collect();
+        let query = query.to_lowercase();
+        self.data
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| {
+                let file = row.file.as_ref()?;
+                file.side_path(side)?;
+                let in_selected_folder = !groups.is_empty()
+                    && row.matches_filter(filter, &query)
+                    && file
+                        .rel
+                        .match_indices('/')
+                        .any(|(end, _)| groups.contains(&file.rel[..=end]));
+                (selected.contains(&i) || in_selected_folder).then(|| file.clone())
+            })
+            .collect()
+    }
+}
+
+pub(super) fn copy_folder_files(s: &Spec, to: usize, files: &[FileEntry]) -> Result<usize> {
+    let paths = s.paths();
+    let selected = files
+        .iter()
+        .filter_map(|file| {
+            let source = file.side_path(1 - to)?;
+            let paired = file.paired_right.as_ref().and_then(|_| file.side_path(to));
+            Some((
+                source,
+                paired.unwrap_or(source),
+                file.side_path(to).is_some(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    ensure!(!selected.is_empty(), "请选中源侧存在的文件");
+    let mut targets = BTreeSet::new();
+    for &(source, target, _) in &selected {
+        ensure!(
+            [source, target].into_iter().all(|rel| Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))),
+            "路径无效"
+        );
+        ensure!(
+            targets.insert(target),
+            "多个文件将写入同一目标路径：{target}"
+        );
+    }
+    if paths.iter().any(|p| vfs::is_remote(p)) {
+        let (from, dest) = (vfs::open(paths[1 - to])?, vfs::open(paths[to])?);
+        ensure!(from.describe() != dest.describe(), "两侧目录相同");
+        for &(_, target, matched) in &selected {
             ensure!(
-                [source, target].into_iter().all(|rel| Path::new(rel)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))),
-                "路径无效"
-            );
-            ensure!(
-                !s.folder.active() || matched || !dst.exists(),
+                !s.folder.active() || matched || !dest.exists(target)?,
                 "目标路径已被其他文件配对占用：{target}"
             );
-            ensure!(
-                src.is_file() && !src.is_symlink() && src.canonicalize()?.starts_with(&from),
-                "源文件无效或为链接"
-            );
-            if dst.exists() {
-                ensure!(src.canonicalize()? != dst.canonicalize()?, "源与目标相同");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let (a, b) = (src.metadata()?, dst.metadata()?);
-                    ensure!(
-                        (a.dev(), a.ino()) != (b.dev(), b.ino()),
-                        "源与目标为同一文件"
-                    );
-                }
+        }
+        for &(source, target, _) in &selected {
+            if source == target {
+                from.copy_to(source, &*dest)?;
+            } else {
+                dest.write(target, &from.read(source)?)?;
             }
-            let mut p = dst.as_path();
-            while p != dest {
-                ensure!(!p.is_symlink(), "跳过符号链接 {}", p.display());
-                p = p.parent().unwrap();
-            }
-            files.push((src, dst))
         }
-        if !confirm(&format!(
-            "复制 {} 个文件到 {}？目标文件将被覆盖。",
-            files.len(),
-            dest.display()
-        )) {
-            return Ok(0);
-        }
-        for (src, dst) in &files {
-            std::fs::create_dir_all(dst.parent().unwrap())?;
-            std::fs::copy(src, dst)?;
-        }
-        Ok(files.len())
+        return Ok(selected.len());
     }
+    let from = Path::new(paths[1 - to]).canonicalize()?;
+    let dest = Path::new(paths[to]).canonicalize()?;
+    ensure!(from != dest, "两侧目录相同");
+    let sources: BTreeSet<_> = selected
+        .iter()
+        .map(|(source, _, _)| from.join(source))
+        .collect();
+    let mut files = vec![];
+    for (source, target, matched) in selected {
+        let src = from.join(source);
+        let dst = dest.join(target);
+        ensure!(!sources.contains(&dst), "目标路径与本次复制的源文件重叠");
+        ensure!(
+            !s.folder.active() || matched || !dst.exists(),
+            "目标路径已被其他文件配对占用：{target}"
+        );
+        ensure!(
+            src.is_file() && !src.is_symlink() && src.canonicalize()?.starts_with(&from),
+            "源文件无效或为链接"
+        );
+        if dst.exists() {
+            ensure!(src.canonicalize()? != dst.canonicalize()?, "源与目标相同");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (a, b) = (src.metadata()?, dst.metadata()?);
+                ensure!(
+                    (a.dev(), a.ino()) != (b.dev(), b.ino()),
+                    "源与目标为同一文件"
+                );
+            }
+        }
+        let mut p = dst.as_path();
+        while p != dest {
+            ensure!(!p.is_symlink(), "跳过符号链接 {}", p.display());
+            p = p.parent().unwrap();
+        }
+        files.push((src, dst))
+    }
+    for (src, dst) in &files {
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        std::fs::copy(src, dst)?;
+    }
+    Ok(files.len())
 }

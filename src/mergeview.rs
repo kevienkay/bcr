@@ -99,38 +99,95 @@ fn append_merge(view: &mut MergeView, lines: [&[&str]; 3], base_offset: usize) {
     let [base_lines, left_lines, right_lines] = lines;
     let blocks = compute_blocks(base_lines, left_lines, right_lines, Algorithm::Patience);
     for blk in &blocks {
-        let kind = classify(blk, base_lines);
-        let info = BlockInfo {
-            kind,
-            base: base_lines[blk.base.clone()]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            left: blk.left.iter().map(|s| s.to_string()).collect(),
-            right: blk.right.iter().map(|s| s.to_string()).collect(),
-            resolution: Resolution::Auto,
-            forced_conflict: false,
-            line_res: Vec::new(),
+        push_block(
+            view,
+            blk,
+            base_lines,
+            classify(blk, base_lines),
+            base_offset,
+        );
+    }
+}
+
+fn push_block(
+    view: &mut MergeView,
+    block: &MergeBlock<'_>,
+    base: &[&str],
+    kind: BlockKind,
+    base_offset: usize,
+) {
+    let first = view.rows.len();
+    let index = view.blocks.len();
+    if kind == BlockKind::Conflict {
+        view.conflicts += 1;
+        view.conflict_rows.push(first);
+        view.conflict_block_indices.push(index);
+    }
+    if kind != BlockKind::Context {
+        view.diff_rows.push(first);
+        view.diff_block_indices.push(index);
+    }
+    expand_block(block, base, kind, view);
+    for row in &mut view.rows[first..] {
+        if let Some(n) = row.base_no.as_mut() {
+            *n += base_offset;
+        }
+    }
+    view.blocks.push(BlockInfo {
+        kind,
+        base: base[block.base.clone()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        left: block.left.iter().map(|s| s.to_string()).collect(),
+        right: block.right.iter().map(|s| s.to_string()).collect(),
+        resolution: Resolution::Auto,
+        forced_conflict: false,
+        line_res: Vec::new(),
+    });
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub fn build_two_way_merge(left: &str, right: &str) -> MergeView {
+    let left: Vec<_> = left.lines().collect();
+    let right: Vec<_> = right.lines().collect();
+    aligned_two_way(&left, &right, None)
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+pub fn aligned_two_way(left: &[&str], right: &[&str], anchor: Option<[usize; 2]>) -> MergeView {
+    let mut view = MergeView::default();
+    if let Some([l, r]) = anchor {
+        append_two_way(&mut view, &left[..l], &right[..r]);
+        append_two_way(&mut view, &left[l..l + 1], &right[r..r + 1]);
+        append_two_way(&mut view, &left[l + 1..], &right[r + 1..]);
+    } else {
+        append_two_way(&mut view, left, right);
+    }
+    view
+}
+
+#[cfg(not(feature = "legacy-egui"))]
+fn append_two_way(view: &mut MergeView, left: &[&str], right: &[&str]) {
+    for op in similar::capture_diff_slices(Algorithm::Patience, left, right) {
+        let equal = op.tag() == similar::DiffTag::Equal;
+        let block = MergeBlock {
+            base: 0..0,
+            left: left[op.old_range()].to_vec(),
+            right: right[op.new_range()].to_vec(),
+            conflict: !equal,
         };
-        if kind == BlockKind::Conflict {
-            view.conflicts += 1;
-            view.conflict_rows.push(view.rows.len());
-            // blocks 尚未 push，当前长度即本块在 blocks 中的下标
-            view.conflict_block_indices.push(view.blocks.len());
-        }
-        // P37-1b：非 Context 块都纳入差异导航
-        if kind != BlockKind::Context {
-            view.diff_rows.push(view.rows.len());
-            view.diff_block_indices.push(view.blocks.len());
-        }
-        let first = view.rows.len();
-        expand_block(blk, base_lines, kind, view);
-        for row in &mut view.rows[first..] {
-            if let Some(n) = row.base_no.as_mut() {
-                *n += base_offset;
-            }
-        }
-        view.blocks.push(info);
+        push_block(
+            view,
+            &block,
+            &[],
+            if equal {
+                BlockKind::Context
+            } else {
+                BlockKind::Conflict
+            },
+            0,
+        );
     }
 }
 
@@ -372,7 +429,7 @@ pub fn render_merged(view: &MergeView, label_l: &str, label_r: &str) -> (Vec<Str
             }
             BlockKind::LeftOnly | BlockKind::Same => out.extend(blk.left.iter().cloned()),
             BlockKind::RightOnly => out.extend(blk.right.iter().cloned()),
-            BlockKind::Context => out.extend(blk.base.iter().cloned()),
+            BlockKind::Context => out.extend(blk.left.iter().cloned()),
             BlockKind::Conflict => unreachable!(),
         }
     }

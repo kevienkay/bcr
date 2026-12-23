@@ -240,10 +240,22 @@ impl Page {
                             menu
                         },
                     ));
-                    bar = bar.child(
-                        chip("execute-sync", "执行同步…", cx)
-                            .on_click(cx.listener(|p, _, w, cx| p.execute_sync(w, cx))),
-                    );
+                    bar = if let Some(pause) = &self.sync_pause {
+                        let label = if pause.paused() {
+                            "继续同步"
+                        } else {
+                            "暂停同步"
+                        };
+                        bar.child(
+                            chip("pause-sync", label, cx)
+                                .on_click(cx.listener(|p, _, _, cx| p.toggle_sync_pause(cx))),
+                        )
+                    } else {
+                        bar.child(
+                            chip("execute-sync", "执行同步…", cx)
+                                .on_click(cx.listener(|p, _, w, cx| p.execute_sync(w, cx))),
+                        )
+                    };
                 }
             }
             Kind::FolderMerge => {

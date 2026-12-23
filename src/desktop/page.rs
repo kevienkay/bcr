@@ -195,6 +195,7 @@ pub(super) struct Page {
     operations: bool,
     option: Entity<InputState>,
     pub busy: bool,
+    sync_pause: Option<operations::SyncPause>,
     sync_failures: Vec<String>,
     pub(super) output: Entity<EditorState>,
     generated_output: String,
@@ -426,6 +427,7 @@ impl Page {
             operations: false,
             option,
             busy: false,
+            sync_pause: None,
             sync_failures: Vec::new(),
             output,
             generated_output: String::new(),
@@ -477,6 +479,9 @@ impl Page {
         self.anchors.clear();
         self.anchor_start = None;
         self.merge_anchor = None;
+        if self.spec.kind == Kind::Merge && self.spec.base.is_empty() && self.side == 1 {
+            self.side = 0;
+        }
         self.focus.focus(w, cx);
         if self.spec.kind == Kind::FindFiles
             && (self.spec.left.is_empty() || self.spec.needle.is_empty())
@@ -843,6 +848,9 @@ impl Page {
         }
     }
     fn transfer(&mut self, to: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading {
+            return;
+        }
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
             if self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty) {
                 self.grid_edit(operations::EditGrid::CopyRow(to), cx);
@@ -853,13 +861,27 @@ impl Page {
             if self.grid.selected.is_empty() || self.spec.paths().contains(&"") {
                 return;
             }
-            match self.grid.copy(&self.spec, to) {
-                Ok(0) => {}
-                Ok(n) => {
-                    self.reload(w, cx);
-                    self.status = format!("已复制 {n} 个文件")
-                }
-                Err(e) => error(e),
+            let query = if self.find {
+                self.search.read(cx).value()
+            } else {
+                SharedString::default()
+            };
+            let files = self.grid.selected_files(1 - to, self.filter, &query);
+            if files.is_empty() {
+                self.status = tr("请选中源侧存在的文件").into();
+                cx.notify();
+                return;
+            }
+            if confirm(&format!(
+                "复制 {} 个文件到 {}？目标文件将被覆盖。",
+                files.len(),
+                self.spec.paths()[to]
+            )) {
+                let spec = self.spec.clone();
+                self.run_disk_job(w, cx, "正在复制…", true, move || {
+                    let count = super::grid::copy_folder_files(&spec, to, &files)?;
+                    Ok(format!("已复制 {count} 个文件"))
+                });
             }
             return;
         }
@@ -947,6 +969,9 @@ impl Page {
         }));
     }
     fn save(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
+        if self.busy || self.loading {
+            return;
+        }
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
             self.save_grid(side, ask, cx);
             return;
@@ -969,6 +994,9 @@ impl Page {
         let value = self.editors[side].read(cx).value().to_string();
         match self.sources[side].save(&target, value, same) {
             Ok(()) => {
+                if !same {
+                    self.spec.folder_review = None;
+                }
                 let p = target.to_string_lossy().into_owned();
                 if side == 0 {
                     self.spec.left = p
@@ -1198,7 +1226,12 @@ impl Page {
                     return;
                 }
                 let Some(path) = selected else { return };
-                p.set_side_path(side, path, w, cx);
+                if side == 2 {
+                    p.spec.base = path;
+                    p.reload(w, cx);
+                } else {
+                    p.set_side_path(side, path, w, cx);
+                }
             });
         })
         .detach();
@@ -1217,6 +1250,7 @@ impl Page {
             self.directory_forward.clear();
         }
         if self.spec.paths()[side] != path {
+            self.spec.folder_review = None;
             self.spec.folder.pairs.clear();
             self.spec.table_parts[side] = 0;
         }
@@ -1275,49 +1309,65 @@ impl Page {
                 self.grid.collapsed.insert(g.clone());
             }
             self.apply_filter(cx);
-        } else if let Some(f) = &r.file {
-            let paths = self.spec.paths();
-            let rel = [0, 1].map(|side| {
-                if crate::vfs::snapshot::source_path(paths[side]).is_some() {
-                    None
-                } else {
-                    f.side_path(side)
+        } else if let Some(file) = &r.file {
+            if let Some(mut spec) = self.folder_child(file, cx) {
+                if self.spec.kind == Kind::Dir {
+                    spec.folder_review = Some(FolderReview {
+                        parent: cx.entity().downgrade(),
+                        roots: self.spec.paths().map(str::to_owned),
+                        file: file.rel.clone(),
+                    });
                 }
-            });
-            if rel.iter().all(Option::is_none) {
+                cx.emit(spec);
+            } else {
                 self.status = tr("目录快照只包含元数据").into();
                 cx.notify();
-                return;
             }
-            if !self.spec.paths().iter().all(|p| Path::new(p).is_dir()) {
-                let mut spec = Spec {
-                    opts: self.spec.opts.clone(),
-                    ..Default::default()
-                };
-                spec.left = rel[0].map_or_else(String::new, |_| paths[0].to_owned());
-                spec.right = rel[1].map_or_else(String::new, |_| paths[1].to_owned());
-                spec.member = rel.map(|p| p.unwrap_or_default().to_owned());
-                cx.emit(spec);
-                return;
-            }
-            let [l, r] = [0, 1].map(|side| {
-                rel[side].map(|path| Path::new(paths[side]).join(path).display().to_string())
-            });
-            if let [Some(l), Some(r)] = [&l, &r] {
-                let mut spec = Spec::pair(l.clone(), r.clone());
-                spec.opts = self.spec.opts.clone();
-                if let Some(settings) = cx.try_global::<settings::Settings>() {
-                    settings.apply_file_viewer(&mut spec);
-                }
-                cx.emit(spec)
+        }
+    }
+
+    fn folder_child(&self, file: &crate::compare::FileEntry, cx: &App) -> Option<Spec> {
+        let paths = self.spec.paths();
+        let rel = [0, 1].map(|side| {
+            if crate::vfs::snapshot::source_path(paths[side]).is_some() {
+                None
             } else {
-                cx.emit(Spec {
+                file.side_path(side)
+            }
+        });
+        if rel.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut spec = if !paths.iter().all(|p| Path::new(p).is_dir()) {
+            Spec {
+                left: rel[0].map_or_else(String::new, |_| paths[0].to_owned()),
+                right: rel[1].map_or_else(String::new, |_| paths[1].to_owned()),
+                member: rel.map(|p| p.unwrap_or_default().to_owned()),
+                ..Default::default()
+            }
+        } else {
+            let [l, r] = [0, 1].map(|side| {
+                rel[side].map(|p| Path::new(paths[side]).join(p).display().to_string())
+            });
+            match (l, r) {
+                (Some(l), Some(r)) => {
+                    let mut spec = Spec::pair(l, r);
+                    if let Some(settings) = cx.try_global::<settings::Settings>() {
+                        settings.apply_file_viewer(&mut spec);
+                    }
+                    spec
+                }
+                (l, r) => Spec {
                     kind: Kind::Edit,
                     left: l.or(r).unwrap_or_default(),
                     ..Default::default()
-                })
+                },
             }
-        }
+        };
+        spec.opts = self.spec.opts.clone();
+        spec.importance = self.spec.importance.clone();
+        spec.replacements = self.spec.replacements.clone();
+        Some(spec)
     }
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         self.remember_pane(w, cx);

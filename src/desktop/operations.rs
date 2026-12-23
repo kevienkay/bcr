@@ -2,7 +2,46 @@ use super::*;
 use crate::gui::grid::SyncChoice;
 use crate::{fsscan::Filter, sync, vfs};
 use anyhow::{bail, ensure, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Condvar, Mutex},
+};
+
+#[derive(Default)]
+struct SyncGate {
+    paused: Mutex<bool>,
+    resumed: Condvar,
+}
+
+impl SyncGate {
+    fn wait(&self) {
+        let paused = self.paused.lock().unwrap();
+        drop(self.resumed.wait_while(paused, |paused| *paused).unwrap());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SyncPause(Arc<SyncGate>);
+
+impl SyncPause {
+    pub(super) fn paused(&self) -> bool {
+        *self.0.paused.lock().unwrap()
+    }
+
+    fn toggle(&self) -> bool {
+        let mut paused = self.0.paused.lock().unwrap();
+        *paused = !*paused;
+        self.0.resumed.notify_all();
+        *paused
+    }
+}
+
+impl Drop for SyncPause {
+    fn drop(&mut self) {
+        *self.0.paused.lock().unwrap() = false;
+        self.0.resumed.notify_all();
+    }
+}
 
 #[derive(Default)]
 struct SyncRun {
@@ -113,6 +152,7 @@ impl Spec {
         let [left, right] = self.paths();
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
         let mut run = SyncRun::default();
+        progress(0);
         for action in actions {
             let failure = match action {
                 SyncAction::Generated(
@@ -133,6 +173,152 @@ impl Spec {
             progress(run.completed + run.failures.len());
         }
         Ok(run)
+    }
+}
+
+impl Page {
+    pub(super) fn review_file(
+        &mut self,
+        forward: bool,
+        copy_to: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.loading || self.picking || self.pending_copy.is_some() {
+            return;
+        }
+        if self.dirty() {
+            self.status = tr("请先保存修改再切换差异文件").into();
+            cx.notify();
+            return;
+        }
+        let Some(review) = self.spec.folder_review.clone() else {
+            return;
+        };
+        let Some(parent) = review.parent.upgrade() else {
+            self.status = tr("父目录比较已关闭").into();
+            cx.notify();
+            return;
+        };
+        let directory = parent.read(cx);
+        if directory.spec.paths() != review.roots.each_ref().map(String::as_str) {
+            self.status = tr("父目录比较的路径已改变").into();
+            cx.notify();
+            return;
+        }
+        if directory.busy || directory.loading {
+            self.status = tr("请等待父目录操作完成").into();
+            cx.notify();
+            return;
+        }
+        let Some(to) = copy_to else {
+            let next = directory
+                .grid
+                .difference_file(&review.file, forward)
+                .and_then(|file| directory.review_child(file, &review, cx));
+            if let Some(spec) = next {
+                self.spec = spec;
+                self.reload(w, cx);
+            } else {
+                self.status = tr("此方向没有更多差异文件").into();
+                cx.notify();
+            }
+            return;
+        };
+        let Some(file) = directory
+            .grid
+            .data
+            .rows
+            .iter()
+            .filter_map(|row| row.file.as_ref())
+            .find(|f| f.rel == review.file && f.side_path(1 - to).is_some())
+            .cloned()
+        else {
+            self.status = tr("源侧没有可复制的文件").into();
+            cx.notify();
+            return;
+        };
+        let spec = directory.spec.clone();
+        if !confirm(&format!(
+            "将 {} 复制到 {}？目标文件将被覆盖。",
+            file.side_path(1 - to).unwrap(),
+            spec.paths()[to]
+        )) {
+            return;
+        }
+
+        parent.update(cx, |p, cx| {
+            p.busy = true;
+            p.status = tr("正在复制…").into();
+            cx.notify();
+        });
+        self.busy = true;
+        self.status = tr("正在复制…").into();
+        let job = cx.background_spawn(async move {
+            let copied = super::super::grid::copy_folder_files(&spec, to, &[file]);
+            let refreshed = Data::load(&spec);
+            (copied, refreshed)
+        });
+        self.pending = Some(cx.spawn_in(w, async move |page, cx| {
+            let (copied, refreshed) = job.await;
+            let _ = page.update_in(cx, |p, w, cx| {
+                let status = match &copied {
+                    Ok(_) => tr("已复制文件").into(),
+                    Err(e) => format!("复制失败 · {e}"),
+                };
+                let next = parent.update(cx, |parent, cx| {
+                    parent.busy = false;
+                    match refreshed {
+                        Ok(data) => {
+                            parent.grid.data = data;
+                            parent.apply_filter(cx);
+                            parent.status = status.clone();
+                        }
+                        Err(e) => parent.status = format!("{status} · 刷新失败 · {e}"),
+                    }
+                    cx.notify();
+                    if copied.is_err() {
+                        return None;
+                    }
+                    let file = parent
+                        .grid
+                        .difference_file(&review.file, true)
+                        .or_else(|| {
+                            parent
+                                .grid
+                                .data
+                                .rows
+                                .iter()
+                                .filter_map(|row| row.file.as_ref())
+                                .find(|file| file.rel == review.file)
+                        })?;
+                    parent.review_child(file, &review, cx)
+                });
+                p.busy = false;
+                if copied.is_ok() {
+                    if let Some(spec) = next {
+                        p.spec = spec;
+                    }
+                    p.reload(w, cx);
+                }
+                p.status = status;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+    fn review_child(
+        &self,
+        file: &crate::compare::FileEntry,
+        review: &FolderReview,
+        cx: &App,
+    ) -> Option<Spec> {
+        let mut spec = self.folder_child(file, cx)?;
+        spec.folder_review = Some(FolderReview {
+            file: file.rel.clone(),
+            ..review.clone()
+        });
+        Some(spec)
     }
 }
 
@@ -248,12 +434,18 @@ impl Page {
         let spec = self.spec.clone();
         let total = rows.len();
         let (sender, mut progress) = tokio::sync::watch::channel(0);
+        let pause = SyncPause::default();
+        let control = Arc::clone(&pause.0);
+        self.sync_pause = Some(pause);
         self.busy = true;
         self.sync_failures.clear();
         self.status = "正在核对同步预览…".into();
         let mut job = cx.background_spawn(async move {
             spec.apply_sync(&preview, &paths, &rows, &overrides, |completed| {
                 sender.send_replace(completed);
+                if completed < total {
+                    control.wait();
+                }
             })
         });
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
@@ -263,7 +455,12 @@ impl Page {
                     Ok(()) = progress.changed() => {
                         let completed = *progress.borrow_and_update();
                         if page.update(cx, |this, cx| {
-                            this.status = format!("正在同步 · {completed}/{total}");
+                            let state = if this.sync_pause.as_ref().is_some_and(SyncPause::paused) {
+                                tr("同步已暂停")
+                            } else {
+                                tr("正在同步")
+                            };
+                            this.status = format!("{state} · {completed}/{total}");
                             cx.notify();
                         }).is_err() {
                             return;
@@ -273,6 +470,7 @@ impl Page {
             };
             let _ = page.update_in(cx, |this, w, cx| {
                 this.busy = false;
+                this.sync_pause = None;
                 this.reload(w, cx);
                 match result {
                     Ok(run) => {
@@ -286,6 +484,18 @@ impl Page {
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn toggle_sync_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(pause) = &self.sync_pause {
+            self.status = if pause.toggle() {
+                tr("将在当前文件操作结束后暂停")
+            } else {
+                tr("正在同步")
+            }
+            .into();
+            cx.notify();
+        }
     }
 
     pub(super) fn show_sync_failures(&self, w: &mut Window, cx: &mut Context<Self>) {
@@ -1039,6 +1249,9 @@ impl Page {
         };
         match result {
             Ok(()) => {
+                if !original {
+                    self.spec.folder_review = None;
+                }
                 let path = target.to_string_lossy().into_owned();
                 if side == 0 {
                     self.spec.left = path
@@ -1802,6 +2015,48 @@ mod tests {
     use crate::sync::SyncOp;
 
     #[test]
+    fn sync_pause_stops_between_files_and_resumes_remaining_work() {
+        use std::{
+            fs,
+            sync::{mpsc, Arc},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let [left, right] = ["left", "right"].map(|s| root.path().join(s));
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        for file in ["a.txt", "b.txt"] {
+            fs::write(left.join(file), file).unwrap();
+        }
+        let spec = Spec {
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+            ..Default::default()
+        };
+        let (plan, paths) = spec.sync_preview().unwrap();
+        let pause = super::SyncPause::default();
+        let gate = Arc::clone(&pause.0);
+        let (reached, paused) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            spec.apply_sync(&plan, &paths, &[0, 1], &Default::default(), |completed| {
+                if completed == 1 {
+                    *gate.paused.lock().unwrap() = true;
+                    reached.send(()).unwrap();
+                    gate.wait();
+                }
+            })
+        });
+        paused
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(fs::read_to_string(right.join("a.txt")).unwrap(), "a.txt");
+        assert!(!right.join("b.txt").exists());
+        assert!(pause.paused());
+        assert!(!pause.toggle());
+        assert_eq!(worker.join().unwrap().unwrap().completed, 2);
+        assert_eq!(fs::read_to_string(right.join("b.txt")).unwrap(), "b.txt");
+    }
+
+    #[test]
     fn sync_rejects_obsolete_preview_and_executes_only_selected_rows() {
         let tmp = tempfile::tempdir().unwrap();
         let [a, b] = ["a", "b"].map(|n| tmp.path().join(n));
@@ -1869,7 +2124,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(result.completed, 1);
-        assert_eq!(progress, [1]);
+        assert_eq!(progress, [0, 1]);
         assert_eq!(std::fs::read(b.join("mapped.md")).unwrap(), b"updated data");
         assert_eq!(std::fs::read(b.join("private")).unwrap(), b"x");
         assert!(!b.join("mapped.txt").exists());

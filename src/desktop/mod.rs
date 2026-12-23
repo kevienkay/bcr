@@ -88,6 +88,13 @@ impl Kind {
         (tr(label), icon, color)
     }
 }
+#[derive(Clone, Debug)]
+struct FolderReview {
+    parent: WeakEntity<Page>,
+    roots: [String; 2],
+    file: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Spec {
@@ -108,6 +115,8 @@ struct Spec {
     #[serde(skip)]
     formats: std::collections::BTreeMap<String, file_formats::FileFormat>,
     member: [String; 2],
+    #[serde(skip)]
+    folder_review: Option<FolderReview>,
     #[serde(skip)]
     initial_text: Option<[String; 2]>,
     sync_mode: SyncMode,
@@ -369,9 +378,12 @@ fn command_line_specs(args: &GuiArgs) -> Vec<Spec> {
         s.out = m[offset + 2].clone();
     } else if let Some(m) = &args.merge {
         s.kind = Kind::Merge;
-        s.base = m[0].clone();
-        s.left = m[1].clone();
-        s.right = m[2].clone();
+        let offset = m.len() - 2;
+        if offset == 1 {
+            s.base = m[0].clone();
+        }
+        s.left = m[offset].clone();
+        s.right = m[offset + 1].clone();
     } else if let Some(p) = &args.edit {
         s.kind = Kind::Edit;
         s.left = p.clone()
@@ -695,7 +707,7 @@ impl Desktop {
             settings.apply_defaults(&mut s);
         }
 
-        if !matches!(k, Kind::Edit | Kind::Patch | Kind::Merge) {
+        if !matches!(k, Kind::Edit | Kind::Patch) {
             self.open(s, w, cx);
             return;
         }
@@ -704,32 +716,16 @@ impl Desktop {
         }
         self.choosing = true;
         cx.spawn_in(w, async move |owner, cx| {
-            let mut paths = Vec::new();
-            let titles = match k {
-                Kind::Edit | Kind::Patch => vec![k.info().0],
-                _ => vec!["选择共同祖先", "选择左侧", "选择右侧"],
+            let Ok(prompt) = cx.update(|_, cx| pick(false, k.info().0, cx)) else {
+                return;
             };
-            for title in &titles {
-                let Ok(prompt) = cx.update(|_, cx| pick(false, title, cx)) else {
-                    return;
-                };
-                let Some(path) = prompt.await else { break };
-                paths.push(path);
-            }
+            let path = prompt.await;
             let _ = owner.update_in(cx, |this, w, cx| {
                 this.choosing = false;
-                if paths.len() != titles.len() {
-                    return;
+                if let Some(path) = path {
+                    s.left = path;
+                    this.open(s, w, cx);
                 }
-                if matches!(k, Kind::Edit | Kind::Patch) {
-                    s.left = paths.remove(0);
-                } else {
-                    s.base = paths[0].clone();
-                    s.left = paths[1].clone();
-                    s.right = paths[2].clone();
-                    s.out = paths.get(3).cloned().unwrap_or_default();
-                }
-                this.open(s, w, cx);
             });
         })
         .detach();
@@ -1267,6 +1263,10 @@ gpui_kit::actions!(
         FindInPage,
         PreviousDiff,
         NextDiff,
+        PreviousDifferenceFile,
+        NextDifferenceFile,
+        CopyFileLeftAndNext,
+        CopyFileRightAndNext,
         CopyLeft,
         CopyRight,
         RefreshView
@@ -1313,6 +1313,8 @@ pub fn run(args: &GuiArgs) -> i32 {
             ),
             KeyBinding::new("f7", NextDiff, None),
             KeyBinding::new("shift-f7", PreviousDiff, None),
+            KeyBinding::new("f8", NextDifferenceFile, None),
+            KeyBinding::new("shift-f8", PreviousDifferenceFile, None),
             KeyBinding::new("ctrl-shift-left", CopyLeft, None),
             KeyBinding::new("ctrl-shift-right", CopyRight, None),
         ]);
@@ -1414,6 +1416,11 @@ fn app_menus(edit: Option<Menu>, has_tabs: bool) -> Vec<Menu> {
             MenuItem::action(tr("查找下一项"), FindNext),
             MenuItem::action(tr("查找上一项"), FindPrevious),
             MenuItem::action(tr("转到行…"), GoToLine),
+            MenuItem::separator(),
+            MenuItem::action(tr("上一个差异文件"), PreviousDifferenceFile),
+            MenuItem::action(tr("下一个差异文件"), NextDifferenceFile),
+            MenuItem::action(tr("复制文件到左侧并打开下一差异文件"), CopyFileLeftAndNext),
+            MenuItem::action(tr("复制文件到右侧并打开下一差异文件"), CopyFileRightAndNext),
             MenuItem::separator(),
         ]);
         window

@@ -2352,3 +2352,139 @@ fn merge_keyboard_can_take_base_without_triggering_grid_navigation(cx: &mut Test
     })
     .unwrap();
 }
+
+#[test]
+fn directory_copy_expands_collapsed_selection_and_respects_filters() {
+    use super::grid::{copy_folder_files, Data, Grid};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["left", "right"].map(|s| dir.path().join(s));
+    std::fs::create_dir_all(left.join("nested/child")).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    for (path, content) in [
+        ("nested/leaf.txt", "leaf"),
+        ("nested/child/deep.txt", "deep"),
+        ("nested/child/private.txt", "private"),
+        ("other.txt", "other"),
+    ] {
+        std::fs::write(left.join(path), content).unwrap();
+    }
+    let spec = Spec {
+        excludes: vec!["**/private.txt".into()],
+        ..Spec::pair(left.display().to_string(), right.display().to_string())
+    };
+    let mut grid = Grid::default();
+    grid.data = Data::load(&spec).unwrap();
+    grid.collapsed.insert("nested/".into());
+    grid.filter(0, "");
+    grid.select(0, false, false);
+    let files = grid.selected_files(0, 0, "");
+    assert_eq!(files.len(), 2);
+    assert_eq!(copy_folder_files(&spec, 1, &files).unwrap(), 2);
+    assert_eq!(
+        std::fs::read_to_string(right.join("nested/child/deep.txt")).unwrap(),
+        "deep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(right.join("nested/leaf.txt")).unwrap(),
+        "leaf"
+    );
+    assert!(!right.join("nested/child/private.txt").exists());
+    assert!(!right.join("other.txt").exists());
+
+    grid.collapsed.clear();
+    grid.filter(0, "");
+    grid.select(0, false, false);
+    grid.select(3, false, true);
+    assert_eq!(grid.selected_files(0, 0, "").len(), 2);
+}
+
+#[gpui_kit::test]
+fn directory_child_navigates_between_visible_differences(cx: &mut TestAppContext) {
+    use super::{Desktop, NextDifferenceFile, PreviousDifferenceFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["left", "right"].map(|s| dir.path().join(s));
+    for (root, contents) in [(&left, "left"), (&right, "right")] {
+        std::fs::create_dir(root).unwrap();
+        for file in ["a.txt", "c.txt"] {
+            std::fs::write(root.join(file), contents).unwrap();
+        }
+        std::fs::write(root.join("b.txt"), "same").unwrap();
+    }
+    let spec = Spec::pair(left.display().to_string(), right.display().to_string());
+    cx.update(gpui_kit::init);
+    let mut content = None;
+    let window = cx.open_window(size(px(1200.), px(740.)), |w, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vec![spec], w, cx));
+        content = Some(desktop.clone());
+        Root::new(desktop, w, cx)
+    });
+    let desktop = content.unwrap();
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click(("row", 0usize), cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| {
+        let child = desktop.read(cx).tabs[1].clone();
+        assert!(child.read(cx).spec.left.ends_with("a.txt"));
+        assert!(child.read(cx).spec.folder_review.is_some());
+        w.dispatch_action(Box::new(NextDifferenceFile), cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| {
+        assert!(desktop.read(cx).tabs[1]
+            .read(cx)
+            .spec
+            .left
+            .ends_with("c.txt"));
+        w.dispatch_action(Box::new(PreviousDifferenceFile), cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    desktop.read_with(cx, |desktop, cx| {
+        assert_eq!(desktop.tabs.len(), 2);
+        assert!(desktop.tabs[1].read(cx).spec.left.ends_with("a.txt"));
+    });
+}
+
+#[gpui_kit::test]
+fn two_way_text_merge_keeps_common_lines_and_resolves_each_difference(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let [left, right] = ["left.txt", "right.txt"].map(|s| dir.path().join(s));
+    std::fs::write(&left, "start\r\nleft\r\nshared\r\nend\r\n").unwrap();
+    std::fs::write(&right, "start\r\nright\r\nshared\r\nadded\r\nend\r\n").unwrap();
+    let (window, page) = open_spec(
+        cx,
+        Spec {
+            kind: Kind::Merge,
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+            ..Default::default()
+        },
+    );
+    cx.update_window(window.into(), |_, w, cx| {
+        assert_eq!(
+            page.read(cx)
+                .output
+                .read(cx)
+                .value()
+                .matches("<<<<<<<")
+                .count(),
+            2
+        );
+        w.click(("row", 1usize), cx);
+        w.click("accept-l", cx);
+        w.click(("row", 3usize), cx);
+        w.click("accept-r", cx);
+        assert_eq!(
+            page.read(cx).output.read(cx).value().as_ref(),
+            "start\r\nleft\r\nshared\r\nadded\r\nend\r\n"
+        );
+    })
+    .unwrap();
+}

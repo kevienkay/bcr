@@ -172,6 +172,7 @@ impl Page {
                 Kind::Merge => has_selection,
                 _ => false,
             },
+            Resolve(Resolution::Base, _) if self.spec.base.is_empty() => false,
             Resolve(_, _) | ToggleConflict => {
                 !self.manual_output(cx) && self.grid.current_merge_change().is_some()
             }
@@ -1014,11 +1015,16 @@ impl Page {
                 })
                 .collect::<Vec<_>>()
         });
-        if anchor.is_some_and(|a| (0..3).any(|i| a[i] >= lines[i].len())) {
+        let has_base = !self.spec.base.is_empty();
+        if anchor.is_some_and(|a| (0..3).any(|i| (i != 0 || has_base) && a[i] >= lines[i].len())) {
             self.status = tr("对齐行超出范围或与已有对齐交叉").into();
             return false;
         }
-        let view = crate::mergeview::aligned_merge(lines.each_ref().map(Vec::as_slice), anchor);
+        let view = if has_base {
+            crate::mergeview::aligned_merge(lines.each_ref().map(Vec::as_slice), anchor)
+        } else {
+            crate::mergeview::aligned_two_way(&lines[1], &lines[2], anchor.map(|a| [a[1], a[2]]))
+        };
         self.grid.data.set_merge(view);
         self.merge_anchor = anchor;
         self.apply_filter(cx);

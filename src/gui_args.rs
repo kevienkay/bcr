@@ -19,8 +19,9 @@ pub struct GuiArgs {
     #[arg(long, hide = true, conflicts_with_all = ["open", "left", "right", "workspace", "edit", "merge", "merge_dir", "patch"])]
     pub compare_with_left: Option<String>,
 
-    /// 三路合并：BASE LEFT RIGHT（三个位置参数）
-    #[arg(long = "merge", num_args = 3, value_names = ["BASE", "LEFT", "RIGHT"])]
+    /// 文本合并：LEFT RIGHT，或 BASE LEFT RIGHT
+    #[cfg_attr(not(feature = "legacy-egui"), arg(long = "merge", num_args = 2..=3, value_name = "FILE"))]
+    #[cfg_attr(feature = "legacy-egui", arg(long = "merge", num_args = 3, value_names = ["BASE", "LEFT", "RIGHT"]))]
     pub merge: Option<Vec<String>>,
 
     /// 忽略所有空白差异
