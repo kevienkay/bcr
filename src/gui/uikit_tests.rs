@@ -2161,7 +2161,10 @@ fn session_center_save_current_and_report_preview() {
         super::diff_report_preview(t)
     };
     assert!(preview.contains("统计"), "报告预览应含统计行");
-    assert!(preview.contains("bcr 文本对比报告"), "报告预览应含标题");
+    assert!(
+        preview.contains("DuetDiff 文本对比报告"),
+        "报告预览应含标题"
+    );
 }
 
 // ---- P39-2d：书签 0-9 / 细节三模式 / 布局 -------------

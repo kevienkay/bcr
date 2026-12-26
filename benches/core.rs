@@ -1,7 +1,7 @@
 //! 核心路径基准测试（criterion，黑盒 CLI 方式）。
 //!
-//! bcr 是纯 bin crate，benches 无法直接 import 内部模块；这里通过
-//! `CARGO_BIN_EXE_bcr`（cargo bench 提供）调用构建好的二进制做端到端计时，
+//! 使用 DuetDiff 的命令行入口，通过
+//! `CARGO_BIN_EXE_duetdiff`（cargo bench 提供）调用构建好的二进制做端到端计时，
 //! 覆盖文本 diff、文件夹对比、CSV 对比、同步计划四条核心路径。
 //!
 //! 运行：`cargo bench --bench core`
@@ -12,7 +12,7 @@ use std::process::Command;
 use tempfile::tempdir;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_bcr")
+    env!("CARGO_BIN_EXE_duetdiff")
 }
 
 /// 构造 n 行的文本（每行含序号，模拟真实文件）
@@ -44,8 +44,8 @@ fn run(args: &[&str]) -> i32 {
     let out = Command::new(bin())
         .args(args)
         .output()
-        .expect("failed to run bcr");
-    assert!(out.status.code().is_some(), "bcr crashed");
+        .expect("failed to run duetdiff");
+    assert!(out.status.code().is_some(), "duetdiff crashed");
     out.status.code().unwrap()
 }
 

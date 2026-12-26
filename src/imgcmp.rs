@@ -550,7 +550,7 @@ pub fn run(args: &ImgcmpArgs) -> i32 {
                     .unwrap_or_default()
                 );
             }
-            eprintln!("bcr: {}", e);
+            eprintln!("duetdiff: {}", e);
             return 2;
         }
     };

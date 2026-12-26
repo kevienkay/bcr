@@ -76,7 +76,7 @@ pub struct CompareArgs {
     #[arg(long = "report-fields", default_value = "")]
     pub report_fields: String,
 
-    /// 报告自定义标题（默认 "bcr compare: L ↔ R"）
+    /// 报告自定义标题（默认 "DuetDiff: L ↔ R"）
     #[arg(long = "report-title")]
     pub report_title: Option<String>,
 
@@ -132,7 +132,7 @@ fn merge_profile(args: &CompareArgs) -> CompareArgs {
     };
     let Ok(p) = crate::profile::get(name) else {
         eprintln!(
-            "bcr: {}",
+            "duetdiff: {}",
             crate::i18n::fmt(crate::i18n::Key::ProfileNotFound, &[name])
         );
         std::process::exit(2);
@@ -723,18 +723,18 @@ pub fn run(args: &CompareArgs) -> i32 {
     let args = &merged;
     // 本地路径需要是目录；zip:// 与 sftp:// 交给 vfs::open 处理
     if !crate::vfs::is_remote(&args.left) && !Path::new(&args.left).is_dir() {
-        eprintln!("bcr: {}", fmt(Key::NotDir, &[&args.left]));
+        eprintln!("duetdiff: {}", fmt(Key::NotDir, &[&args.left]));
         return 2;
     }
     if !crate::vfs::is_remote(&args.right) && !Path::new(&args.right).is_dir() {
-        eprintln!("bcr: {}", fmt(Key::NotDir, &[&args.right]));
+        eprintln!("duetdiff: {}", fmt(Key::NotDir, &[&args.right]));
         return 2;
     }
 
     let filter = match Filter::new(&args.includes, &args.excludes) {
         Ok(f) => f.set_follow_symlinks(args.follow_symlinks),
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::FilterError, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::FilterError, &[&e.to_string()]));
             return 2;
         }
     };
@@ -743,7 +743,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -753,7 +753,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.right, &e.to_string()])
             );
             return 2;
@@ -785,13 +785,13 @@ pub fn run(args: &CompareArgs) -> i32 {
     let result = match result {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
             return 2;
         }
     };
 
     for w in &result.warnings {
-        eprintln!("bcr: {w}");
+        eprintln!("duetdiff: {w}");
     }
 
     // JSON 契约输出：stdout 只输出 JSON，人类可读错误走 stderr
@@ -864,7 +864,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         );
         if let Err(e) = std::fs::write(html_path, html) {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::WriteFailed, &[html_path, &e.to_string()])
             );
             return 2;
@@ -874,7 +874,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         let fields = match crate::report::parse_fields(&args.report_fields) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("bcr: {}", e);
+                eprintln!("duetdiff: {}", e);
                 return 2;
             }
         };
@@ -887,7 +887,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         let txt = crate::report::render_txt_opts(&args.left, &args.right, &result, &fields, &opts);
         if let Err(e) = std::fs::write(txt_path, txt) {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::WriteFailed, &[txt_path, &e.to_string()])
             );
             return 2;
@@ -897,7 +897,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         let fields = match crate::report::parse_fields(&args.report_fields) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("bcr: {}", e);
+                eprintln!("duetdiff: {}", e);
                 return 2;
             }
         };
@@ -910,7 +910,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         let csv = crate::report::render_csv_opts(&args.left, &args.right, &result, &fields, &opts);
         if let Err(e) = std::fs::write(csv_path, csv) {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::WriteFailed, &[csv_path, &e.to_string()])
             );
             return 2;
@@ -922,7 +922,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         let fields = match crate::report::parse_fields(&args.report_fields) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("bcr: {}", e);
+                eprintln!("duetdiff: {}", e);
                 return 2;
             }
         };
@@ -934,7 +934,7 @@ pub fn run(args: &CompareArgs) -> i32 {
         };
         let txt = crate::report::render_txt_opts(&args.left, &args.right, &result, &fields, &opts);
         if let Err(e) = print_text(&txt) {
-            eprintln!("bcr: 打印失败: {e}（可改用 --txt 导出后手动打印）");
+            eprintln!("duetdiff: 打印失败: {e}（可改用 --txt 导出后手动打印）");
             return 2;
         }
     }

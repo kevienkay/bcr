@@ -6,6 +6,17 @@ struct Desktops(HashMap<AnyWindowHandle, WeakEntity<Desktop>>);
 impl Global for Desktops {}
 use gpui_kit::base::Root;
 
+pub(super) fn window_options() -> WindowOptions {
+    WindowOptions {
+        app_id: Some("duetdiff".into()),
+        #[cfg(target_os = "linux")]
+        icon: image::load_from_memory(crate::APP_ICON)
+            .ok()
+            .map(|icon| std::sync::Arc::new(icon.into_rgba8())),
+        ..Default::default()
+    }
+}
+
 pub(super) fn open_desktop(
     specs: Vec<Spec>,
     cx: &mut App,
@@ -28,10 +39,10 @@ pub(super) fn open_workspace_window(
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
-            title: Some("bcr".into()),
+            title: Some(crate::APP_NAME.into()),
             ..Default::default()
         }),
-        ..Default::default()
+        ..window_options()
     };
     gpui_kit::open_window(options, cx, move |w, cx| {
         settings.apply_theme(w, cx);

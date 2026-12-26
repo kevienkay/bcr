@@ -229,7 +229,7 @@ fn session_menu(app: &mut DiffApp, ui: &mut egui::Ui) {
         if ui.button(t(I18nKey::MenuSaveWorkspaceAs)).clicked() {
             ui.close();
             if let Some(p) = rfd::FileDialog::new()
-                .set_file_name("bcr-workspace.toml")
+                .set_file_name("duetdiff-workspace.toml")
                 .save_file()
             {
                 if let Err(e) = app.save_workspace(&p) {
@@ -1692,7 +1692,7 @@ fn tools_menu(app: &mut DiffApp, ui: &mut egui::Ui) {
         if ui.button(t(I18nKey::MenuExportSettings)).clicked() {
             ui.close();
             if let Some(p) = rfd::FileDialog::new()
-                .set_file_name("bcr-settings.toml")
+                .set_file_name("duetdiff-settings.toml")
                 .save_file()
             {
                 if let Err(e) = app.settings.export_to(&p) {

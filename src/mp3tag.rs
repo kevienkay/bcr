@@ -837,7 +837,7 @@ const ID3V1_GENRES: [&str; 80] = [
 // CLI
 // ---------------------------------------------------------------------------
 
-/// `bcr mp3tag <left> <right>` 参数
+/// `duetdiff mp3tag <left> <right>` 参数
 #[derive(clap::Args, Debug)]
 pub struct Mp3tagArgs {
     /// 左侧 MP3 文件
@@ -875,7 +875,7 @@ pub fn run(args: &Mp3tagArgs) -> i32 {
                     .unwrap_or_default()
                 );
             }
-            eprintln!("bcr: {}", e);
+            eprintln!("duetdiff: {}", e);
             return 2;
         }
     };

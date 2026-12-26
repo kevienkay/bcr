@@ -55,7 +55,7 @@ pub struct SessionArgs {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum SessionCmd {
-    /// 保存当前比较为会话：bcr session save <name> <left> <right> [选项]
+    /// 保存当前比较为会话：duetdiff session save <name> <left> <right> [选项]
     Save(SaveArgs),
     /// 列出全部会话
     List,
@@ -134,7 +134,7 @@ pub fn run(args: &SessionArgs) -> i32 {
 fn run_save(a: &SaveArgs) -> i32 {
     let mut all = load();
     if all.sessions.contains_key(&a.name) {
-        eprintln!("bcr: {}", fmt(Key::SessionExists, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::SessionExists, &[&a.name]));
         return 2;
     }
     all.sessions.insert(
@@ -157,7 +157,7 @@ fn run_save(a: &SaveArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::SessionWriteFailed, &[&e]));
+            eprintln!("duetdiff: {}", fmt(Key::SessionWriteFailed, &[&e]));
             2
         }
     }
@@ -193,7 +193,7 @@ fn run_list() -> i32 {
 fn run_run(a: &RunArgs) -> i32 {
     let all = load();
     let Some(s) = all.sessions.get(&a.name) else {
-        eprintln!("bcr: {}", fmt(Key::SessionNotFound, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::SessionNotFound, &[&a.name]));
         return 2;
     };
     let args = CompareArgs {
@@ -232,7 +232,7 @@ fn run_run(a: &RunArgs) -> i32 {
 fn run_delete(a: &DeleteArgs) -> i32 {
     let mut all = load();
     if all.sessions.remove(&a.name).is_none() {
-        eprintln!("bcr: {}", fmt(Key::SessionNotFound, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::SessionNotFound, &[&a.name]));
         return 2;
     }
     match save_all(&all) {
@@ -241,7 +241,7 @@ fn run_delete(a: &DeleteArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::SessionWriteFailed, &[&e]));
+            eprintln!("duetdiff: {}", fmt(Key::SessionWriteFailed, &[&e]));
             2
         }
     }

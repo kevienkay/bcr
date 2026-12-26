@@ -521,7 +521,7 @@ impl Page {
         }
         let dialog = rfd::FileDialog::new()
             .set_title("导出比较报告")
-            .set_file_name("bcr-report.html")
+            .set_file_name("duetdiff-report.html")
             .add_filter("HTML", &["html"])
             .add_filter("文本", &["txt"])
             .add_filter("CSV", &["csv"]);
@@ -616,7 +616,7 @@ impl Page {
         if self.busy || self.loading {
             return;
         }
-        let snapshot = rfd::FileDialog::new().add_filter("bcr", &["json"]);
+        let snapshot = rfd::FileDialog::new().add_filter(crate::APP_NAME, &["json"]);
         if save {
             let source = self.spec.paths()[side].to_owned();
             if source.is_empty() {

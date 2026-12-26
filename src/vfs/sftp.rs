@@ -111,7 +111,7 @@ impl Handler for KeyVerify {
         if matched {
             // 有条目但密钥不匹配 → 拒绝（可能中间人攻击或 host key 更换）
             eprintln!(
-                "bcr: host key 不匹配 {}(known_hosts 已记录不同密钥；如确认服务器重装，请删除 ~/.bcr-known-hosts 对应条目)",
+                "duetdiff: host key 不匹配 {}(known_hosts 已记录不同密钥；如确认服务器重装，请删除 ~/.bcr-known-hosts 对应条目)",
                 self.target
             );
             return Ok(false);
@@ -131,7 +131,7 @@ impl Handler for KeyVerify {
             .is_ok()
         {
             eprintln!(
-                "bcr: 首次连接，host key 已保存到 {}（TOFU）",
+                "duetdiff: 首次连接，host key 已保存到 {}（TOFU）",
                 path.display()
             );
         }

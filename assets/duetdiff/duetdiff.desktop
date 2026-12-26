@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DuetDiff
+Comment=Compare and merge files, sync folders
+Exec=duetdiff gui --open %F
+MimeType=text/plain;inode/directory;application/zip;text/csv;application/pdf;image/png;image/jpeg;
+Icon=duetdiff
+StartupWMClass=duetdiff
+Terminal=false
+Categories=Utility;Development;

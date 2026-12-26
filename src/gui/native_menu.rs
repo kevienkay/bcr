@@ -442,7 +442,7 @@ mod plat {
         // 若不显式提供这一项，第一个业务子菜单（会话）会被系统当成应用菜单，
         // 于是「会话」在菜单栏里消失（标题变成 App 名）。这里补齐标准应用菜单。
         {
-            let m = Submenu::with_id("app", "bcr", true);
+            let m = Submenu::with_id("app", crate::APP_NAME, true);
             m.append(&PredefinedMenuItem::about(
                 None,
                 Some(muda::AboutMetadata::default()),
@@ -501,7 +501,7 @@ mod plat {
             m.append(&fixed("clip_left", "剪贴板 → 左侧"));
             m.append(&fixed("clip_right", "剪贴板 → 右侧"));
             m.append(&PredefinedMenuItem::separator());
-            m.append(&fixed("quit", "退出 bcr"));
+            m.append(&fixed("quit", "退出 DuetDiff"));
             menu.append(&m);
         }
         // ---- 编辑 ----

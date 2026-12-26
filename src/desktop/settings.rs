@@ -191,7 +191,7 @@ impl Settings {
         for (name, chord) in shortcuts {
             match Self::shortcut_binding(&name, chord.trim(), cx) {
                 Ok(binding) => cx.bind_keys([binding]),
-                Err(error) => eprintln!("bcr: {name} · {error}"),
+                Err(error) => eprintln!("duetdiff: {name} · {error}"),
             }
         }
     }
@@ -263,7 +263,7 @@ impl Settings {
             settings.window_size = Some([b.size.width.into(), b.size.height.into()]);
         }
         if let Err(e) = settings.save() {
-            eprintln!("bcr: {e}")
+            eprintln!("duetdiff: {e}")
         }
         cx.set_global(settings);
     }
@@ -387,7 +387,7 @@ impl Settings {
                     ..Default::default()
                 }),
                 is_minimizable: false,
-                ..Default::default()
+                ..windows::window_options()
             },
             cx,
             |w, cx| {
@@ -399,7 +399,7 @@ impl Settings {
             let result = task.await;
             cx.update(|cx| cx.default_global::<PanelState>().opening = false);
             if let Err(e) = result {
-                eprintln!("bcr: {e}");
+                eprintln!("duetdiff: {e}");
             }
         })
         .detach();
@@ -1200,7 +1200,7 @@ impl Panel {
                 let path = Settings::path();
                 let output = cx.prompt_for_new_path(
                     path.parent().unwrap_or(Path::new(".")),
-                    Some("bcr-settings.toml"),
+                    Some("duetdiff-settings.toml"),
                 );
                 let settings = cx.global::<Settings>().clone();
                 cx.spawn(async move |_, _| {

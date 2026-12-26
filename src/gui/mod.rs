@@ -1446,7 +1446,7 @@ impl DiffApp {
                                     );
                                     ui.label(
                                         RichText::new(
-                                            "用 bcr session save 保存\n左侧/右侧路径到会话",
+                                            "用 duetdiff session save 保存\n左侧/右侧路径到会话",
                                         )
                                         .size(11.0)
                                         .color(ui.visuals().weak_text_color()),
@@ -1570,7 +1570,7 @@ impl DiffApp {
                 // ---- 主区：会话类型大按钮（BC 式竖排/网格 + 拖放提示）----
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("bcr")
+                        RichText::new(crate::APP_NAME)
                             .size(34.0)
                             .strong()
                             .color(theme::folder_color(ui.visuals().dark_mode)),
@@ -1765,7 +1765,7 @@ fn scan_cloud_root(url: &str) -> Option<Vec<String>> {
     let v = match crate::vfs::open(url.trim()) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("bcr: 打开 {url} 失败: {e}");
+            eprintln!("duetdiff: 打开 {url} 失败: {e}");
             return None;
         }
     };
@@ -1773,7 +1773,7 @@ fn scan_cloud_root(url: &str) -> Option<Vec<String>> {
     let map = match v.scan(&filter) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("bcr: 扫描 {url} 失败: {e}");
+            eprintln!("duetdiff: 扫描 {url} 失败: {e}");
             return None;
         }
     };
@@ -1875,7 +1875,7 @@ fn tab_from_session(s: &windows::Session) -> Option<Tab> {
 fn diff_report_preview(t: &crate::gui::difftab::DiffTab) -> String {
     let mut out = String::new();
     let s = &t.stats;
-    out.push_str("bcr 文本对比报告\n");
+    out.push_str("DuetDiff 文本对比报告\n");
     out.push_str(&format!(
         "统计: {} 相同, {} 仅左侧, {} 仅右侧, {} 修改\n",
         s.equal, s.delete, s.insert, s.replace
@@ -2033,11 +2033,11 @@ impl eframe::App for DiffApp {
         // Git 配置帮助弹窗
         if self.show_git_help {
             let lines = [
-                "[difftool \"bcr\"]",
-                "\tcmd = bcr diff \"$LOCAL\" \"$REMOTE\" -L \"$LOCAL\" -L \"$REMOTE\"",
+                "[difftool \"duetdiff\"]",
+                "\tcmd = duetdiff diff \"$LOCAL\" \"$REMOTE\" -L \"$LOCAL\" -L \"$REMOTE\"",
                 "",
-                "[mergetool \"bcr\"]",
-                "\tcmd = bcr merge \"$BASE\" \"$LOCAL\" \"$REMOTE\" -o \"$MERGED\"",
+                "[mergetool \"duetdiff\"]",
+                "\tcmd = duetdiff merge \"$BASE\" \"$LOCAL\" \"$REMOTE\" -o \"$MERGED\"",
             ];
             let config = lines.join("\n");
             crate::gui::common::dialog_window(ui.ctx(), crate::i18n::t(crate::i18n::Key::GitTitle))
@@ -2068,8 +2068,8 @@ impl eframe::App for DiffApp {
                     });
                     ui.separator();
                     ui.label(crate::i18n::t(crate::i18n::Key::GitUsage));
-                    ui.monospace("git difftool --tool=bcr");
-                    ui.monospace("git mergetool --tool=bcr");
+                    ui.monospace("git difftool --tool=duetdiff");
+                    ui.monospace("git mergetool --tool=duetdiff");
                     ui.label(crate::i18n::t(crate::i18n::Key::GitExit));
                 });
         }
@@ -2132,9 +2132,9 @@ impl eframe::App for DiffApp {
             .default_size([400.0, 260.0])
             .open(&mut keep)
             .show(ui.ctx(), |ui| {
-                ui.label(RichText::new("bcr").size(26.0).strong());
+                ui.label(RichText::new(crate::APP_NAME).size(26.0).strong());
                 ui.label(format!(
-                    "v{} — Beyond Compare 风格文件对比工具",
+                    "v{} — 文件比较、合并与目录同步工具",
                     env!("CARGO_PKG_VERSION")
                 ));
                 ui.separator();
@@ -2376,7 +2376,7 @@ impl eframe::App for DiffApp {
                 ui.monospace(".docx = \"wps\"");
                 ui.monospace(".pdf  = \"open\"");
                 ui.add_space(6.0);
-                ui.label("CLI 用法：bcr diff a.docx b.docx --external");
+                ui.label("CLI 用法：duetdiff diff a.docx b.docx --external");
                 ui.label("GUI 目录对比：右键文件 → 外部工具对比");
             });
             if !keep {
@@ -2414,7 +2414,7 @@ impl eframe::App for DiffApp {
                             .color(ui.visuals().weak_text_color()),
                         );
                     });
-                    // P39-2c：保存当前会话（GUI 入口，替代命令行 bcr session save）
+                    // P39-2c：保存当前会话（GUI 入口，替代命令行 duetdiff session save）
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::t(crate::i18n::Key::SessionName));
                         let resp = ui.add(
@@ -2686,7 +2686,9 @@ impl eframe::App for DiffApp {
                                     });
                                 }
                             } else {
-                                ui.label("左侧选择一个规则集，或用命令行 bcr profile save 新建");
+                                ui.label(
+                                    "左侧选择一个规则集，或用命令行 duetdiff profile save 新建",
+                                );
                             }
                         });
                     });
@@ -3095,7 +3097,7 @@ impl DiffApp {
             Cmd::DetailAlign => self.with_active_diff(|t| t.set_detail_mode(DM::Align)),
             Cmd::ExportSettings => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name("bcr-settings.toml")
+                    .set_file_name("duetdiff-settings.toml")
                     .save_file()
                 {
                     if let Err(e) = self.settings.export_to(&p) {
@@ -3173,7 +3175,7 @@ impl DiffApp {
             Cmd::TextFindInFiles => self.with_active_textedit(|t| t.open_find_in_files()),
             Cmd::SaveWorkspace => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name("bcr-workspace.toml")
+                    .set_file_name("duetdiff-workspace.toml")
                     .save_file()
                 {
                     if let Err(e) = self.save_workspace(&p) {
@@ -4187,6 +4189,7 @@ pub fn run(args: &GuiArgs) -> i32 {
     let win = settings.window_size.unwrap_or([1360.0, 860.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(eframe::icon_data::from_png_bytes(crate::APP_ICON).expect("DuetDiff icon"))
             .with_inner_size([win[0], win[1]])
             .with_title(crate::i18n::t(crate::i18n::Key::WinTitle)),
         ..Default::default()
@@ -4301,7 +4304,7 @@ pub fn run(args: &GuiArgs) -> i32 {
     app.multi_window = true;
 
     match eframe::run_native(
-        "bcr",
+        crate::APP_NAME,
         options,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
@@ -4323,7 +4326,7 @@ pub fn run(args: &GuiArgs) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 crate::i18n::fmt(crate::i18n::Key::GuiFail, &[&e.to_string()])
             );
             2

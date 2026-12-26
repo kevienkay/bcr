@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bcr M1-M4 验收测试套件
+# DuetDiff M1-M4 验收测试套件
 # 用法: bash tests/acceptance.sh
 set -u
 
@@ -8,14 +8,14 @@ set -u
 export BCR_LANG=zh
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/target/release/bcr"
-if [ ! -x "$BIN" ] && [ -x "$ROOT/target/release/bcr.exe" ]; then
-  BIN="$ROOT/target/release/bcr.exe"
+BIN="$ROOT/target/release/duetdiff"
+if [ ! -x "$BIN" ] && [ -x "$ROOT/target/release/duetdiff.exe" ]; then
+  BIN="$ROOT/target/release/duetdiff.exe"
 fi
 if [ ! -x "$BIN" ]; then
   echo "== 构建 release 二进制 =="
   (cd "$ROOT" && cargo build --release) || { echo "构建失败"; exit 2; }
-  if [ -x "$ROOT/target/release/bcr.exe" ]; then BIN="$ROOT/target/release/bcr.exe"; fi
+  if [ -x "$ROOT/target/release/duetdiff.exe" ]; then BIN="$ROOT/target/release/duetdiff.exe"; fi
 fi
 
 WORK="$(mktemp -d /tmp/bcr-accept.XXXXXX)"

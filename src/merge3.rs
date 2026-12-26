@@ -1,6 +1,6 @@
 //! P28 批次 2：三路文件夹合并（对标 Beyond Compare Pro 的 folder merge）。
 //!
-//! `bcr merge3 BASE LEFT RIGHT -o OUT`：把 BASE/LEFT/RIGHT 三个目录合并到输出目录。
+//! `duetdiff merge3 BASE LEFT RIGHT -o OUT`：把 BASE/LEFT/RIGHT 三个目录合并到输出目录。
 //!
 //! 规则（与 BC 对齐）：
 //! - 三侧相同 / 仅一侧存在 / 单侧修改 → 直接复制该侧版本到输出
@@ -435,14 +435,14 @@ pub fn run(args: &Merge3Args) -> i32 {
         ("right", &args.right),
     ] {
         if !crate::vfs::is_remote(p) && !std::path::Path::new(p).is_dir() {
-            eprintln!("bcr: {} ({label})", fmt(Key::NotDir, &[p]));
+            eprintln!("duetdiff: {} ({label})", fmt(Key::NotDir, &[p]));
             return 2;
         }
     }
     let filter = match crate::fsscan::Filter::new(&args.include, &args.exclude) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::FilterError, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::FilterError, &[&e.to_string()]));
             return 2;
         }
     };
@@ -450,7 +450,7 @@ pub fn run(args: &Merge3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.base, &e.to_string()])
             );
             return 2;
@@ -460,7 +460,7 @@ pub fn run(args: &Merge3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -470,7 +470,7 @@ pub fn run(args: &Merge3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.right, &e.to_string()])
             );
             return 2;
@@ -486,7 +486,7 @@ pub fn run(args: &Merge3Args) -> i32 {
     ) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
             return 2;
         }
     };
@@ -547,7 +547,7 @@ pub fn run(args: &Merge3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.output, &e.to_string()])
             );
             return 2;
@@ -579,7 +579,7 @@ pub fn run(args: &Merge3Args) -> i32 {
         }
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::WriteFailed, &[&args.output, &e.to_string()])
             );
             2

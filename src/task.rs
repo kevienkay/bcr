@@ -8,7 +8,7 @@
 //!
 //! 命令集:load / compare / compare3 / csv / merge / sync / report / echo / exit
 //! 执行语义:顺序执行,遇错即停(或 continue_on_error);退出码取最后一步结果
-//! 校验:`bcr task check` 只做 schema/命令/参数校验,不执行
+//! 校验:`duetdiff task check` 只做 schema/命令/参数校验,不执行
 
 use clap::{Args, Subcommand};
 use serde::Deserialize;
@@ -357,19 +357,19 @@ fn execute_step(
             if let Some(sess) = session {
                 let all = crate::session::load();
                 if !all.sessions.contains_key(&sess) {
-                    eprintln!("bcr: 会话不存在: {sess}");
+                    eprintln!("duetdiff: 会话不存在: {sess}");
                     return 2;
                 }
             }
             if let Some(l) = &left {
                 if !crate::vfs::is_remote(l) && !Path::new(l).exists() {
-                    eprintln!("bcr: 路径不存在: {l}");
+                    eprintln!("duetdiff: 路径不存在: {l}");
                     return 2;
                 }
             }
             if let Some(r) = &right {
                 if !crate::vfs::is_remote(r) && !Path::new(r).exists() {
-                    eprintln!("bcr: 路径不存在: {r}");
+                    eprintln!("duetdiff: 路径不存在: {r}");
                     return 2;
                 }
             }
@@ -584,7 +584,7 @@ fn execute_step(
                 return 0;
             }
             let Some(result) = &ctx.last_compare else {
-                eprintln!("bcr: report 需要先执行 compare 步骤");
+                eprintln!("duetdiff: report 需要先执行 compare 步骤");
                 return 2;
             };
             let code = match format.as_str() {
@@ -637,7 +637,7 @@ fn execute_step(
                     write_report(&output, html.as_bytes())
                 }
                 other => {
-                    eprintln!("bcr: 不支持的报告格式: {other}(支持 txt/csv/html)");
+                    eprintln!("duetdiff: 不支持的报告格式: {other}(支持 txt/csv/html)");
                     2
                 }
             };
@@ -647,7 +647,7 @@ fn execute_step(
             code
         }
         other => {
-            eprintln!("bcr: 未知命令: {other}");
+            eprintln!("duetdiff: 未知命令: {other}");
             2
         }
     }
@@ -655,7 +655,7 @@ fn execute_step(
 
 fn write_report(path: &str, data: &[u8]) -> i32 {
     if let Err(e) = std::fs::write(path, data) {
-        eprintln!("bcr: 写入 {path} 失败: {e}");
+        eprintln!("duetdiff: 写入 {path} 失败: {e}");
         2
     } else {
         0
@@ -666,19 +666,19 @@ fn write_report(path: &str, data: &[u8]) -> i32 {
 // CLI 入口
 // ---------------------------------------------------------------------------
 
-/// `bcr task run/check` 入口
+/// `duetdiff task run/check` 入口
 pub fn run(args: &TaskArgs) -> i32 {
     match &args.cmd {
         TaskCmd::Run(run_args) => {
             let task = match load_task(&run_args.file) {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("bcr: {e}");
+                    eprintln!("duetdiff: {e}");
                     return 2;
                 }
             };
             if let Err(e) = validate(&task) {
-                eprintln!("bcr: 清单校验失败: {e}");
+                eprintln!("duetdiff: 清单校验失败: {e}");
                 return 2;
             }
             if run_args.dry_run {
@@ -701,7 +701,7 @@ pub fn run(args: &TaskArgs) -> i32 {
             let task = match load_task(&check_args.file) {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!("bcr: {e}");
+                    eprintln!("duetdiff: {e}");
                     return 2;
                 }
             };
@@ -711,7 +711,7 @@ pub fn run(args: &TaskArgs) -> i32 {
                     0
                 }
                 Err(e) => {
-                    eprintln!("bcr: {e}");
+                    eprintln!("duetdiff: {e}");
                     2
                 }
             }

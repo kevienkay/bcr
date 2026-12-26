@@ -1,10 +1,15 @@
 # Changelog
 
-bcr — Beyond Compare 风格的文件对比工具（Rust 实现）。本文件遵循
+DuetDiff（原 bcr）是一款文件比较、合并与目录同步工具。本文件遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/) 格式，
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
 ## [Unreleased]
+
+### DuetDiff 名称和图标
+
+- 桌面主页、原生菜单、报告和三平台安装包启用 DuetDiff 名称与蓝橙双 D 图标。
+- 新增主命令 `duetdiff`，保留 `bcr` 命令、现有配置与会话、Python 模块和环境变量。
 
 ### 各会话的编辑菜单
 

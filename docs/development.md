@@ -5,7 +5,8 @@
 ## 架构
 
 ```
-src/main.rs     CLI 入口（clap 子命令分发，全局 --lang/--encoding/--max-size）
+src/bin/        duetdiff 主命令及 bcr 兼容命令
+src/lib.rs      共享 CLI 入口（clap 子命令分发，全局 --lang/--encoding/--max-size）
 src/diff.rs     M1 参数解析、输入读取、diff 引擎（similar::capture_diff_slices）
 src/render.rs   M1 unified 渲染：hunk 分组、行内高亮、ANSI 着色
 src/encoding.rs P0 编码检测与二进制检测：decode 检测链、TextFile、按原编码回写
@@ -60,5 +61,7 @@ cargo test --locked --features legacy-egui
 GPUI 独立原型、基准复跑方法与测量口径见 [原型说明](../prototypes/gpui/README.md) 和 [验证记录](P67-gpui-validation.md)。
 
 ## 打包与分发
+
+桌面图标位于 [assets/duetdiff](../assets/duetdiff/)。`duetdiff.png` 是原稿，`duetdiff-256.png` 用于主页和 Linux 桌面，`duetdiff.icns` 用于 macOS，`duetdiff.ico` 用于 Windows。
 
 打包设计见 [P30](P30-packaging.md)，实际脚本为 [macOS](../scripts/package-macos.sh)、[Windows](../scripts/package-windows.ps1) 和 [Linux](../scripts/package-linux.sh)。CI 与发布配置分别位于 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 和 [.github/workflows/release.yml](../.github/workflows/release.yml)。

@@ -64,7 +64,7 @@ fn csv_escape(s: &str) -> String {
 /// 报告布局选项
 #[derive(Debug, Clone)]
 pub struct ReportOptions {
-    /// 自定义标题（None = 默认 "bcr compare: L ↔ R"）
+    /// 自定义标题（None = 默认 "DuetDiff: L ↔ R"）
     pub title: Option<String>,
     /// 是否输出统计行（默认 true）
     pub include_stats: bool,
@@ -122,7 +122,7 @@ pub fn render_txt_opts(
     let st = result.stats;
     match &opts.title {
         Some(t) => out.push_str(&format!("{}\n", t)),
-        None => out.push_str(&format!("bcr compare: {}  ↔  {}\n", left, right)),
+        None => out.push_str(&format!("DuetDiff: {}  ↔  {}\n", left, right)),
     }
     if opts.include_stats {
         out.push_str(&format!(

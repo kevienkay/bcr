@@ -433,7 +433,7 @@ fn icon(name: &str) -> Icon {
 }
 fn confirm(message: &str) -> bool {
     rfd::MessageDialog::new()
-        .set_title("bcr")
+        .set_title(crate::APP_NAME)
         .set_description(message)
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show()
@@ -441,7 +441,7 @@ fn confirm(message: &str) -> bool {
 }
 fn error(message: impl ToString) {
     rfd::MessageDialog::new()
-        .set_title("bcr")
+        .set_title(crate::APP_NAME)
         .set_description(message.to_string())
         .set_level(rfd::MessageLevel::Error)
         .show();
@@ -459,7 +459,7 @@ fn pick(dir: bool, name: &str, cx: &mut App) -> Task<Option<String>> {
         Ok(Ok(Some(paths))) => paths.first().map(|p| p.to_string_lossy().into_owned()),
         Ok(Ok(None)) => None,
         result => {
-            eprintln!("bcr: path prompt failed: {result:?}");
+            eprintln!("duetdiff: path prompt failed: {result:?}");
             None
         }
     })
@@ -754,7 +754,7 @@ impl Desktop {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    e => eprintln!("bcr: path prompt failed: {e:?}"),
+                    e => eprintln!("duetdiff: path prompt failed: {e:?}"),
                 }
             });
         })
@@ -787,7 +787,7 @@ impl Desktop {
             };
             let prompt = cx.prompt_for_new_path(
                 &std::env::current_dir().unwrap_or_default(),
-                Some("bcr-workspace.toml"),
+                Some("duetdiff-workspace.toml"),
             );
             cx.spawn(async move |_, _| {
                 if let Some(path) = prompt.await?? {
@@ -859,6 +859,13 @@ impl Desktop {
         }
     }
     fn home(&self, w: &Window, cx: &Context<Self>) -> Div {
+        use std::sync::{Arc, LazyLock};
+        static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                crate::APP_ICON.to_vec(),
+            ))
+        });
         let width = w.viewport_size().width;
         let columns = if width >= px(880.) {
             4
@@ -883,6 +890,17 @@ impl Desktop {
                     .border_color(t.border)
                     .p_3()
                     .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(img(LOGO.clone()).size(px(40.)))
+                            .child(crate::APP_NAME),
+                    )
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1282,7 +1300,7 @@ pub fn run(args: &GuiArgs) -> i32 {
             (Workspace::default(), Some(e.to_string()))
         }
         Err(e) => {
-            eprintln!("bcr: {e}");
+            eprintln!("duetdiff: {e}");
             return 2;
         }
     };
@@ -1297,6 +1315,7 @@ pub fn run(args: &GuiArgs) -> i32 {
         }
     });
     app.run(move |cx| {
+        cx.set_app_identity("com.duetdiff.app", crate::APP_NAME);
         gpui_kit::init(cx);
         cx.set_global(startup);
         cx.set_global(settings);
@@ -1436,10 +1455,10 @@ fn app_menus(edit: Option<Menu>, has_tabs: bool) -> Vec<Menu> {
         .push(MenuItem::action(tr("合并所有窗口"), MergeWindows));
 
     let mut menus = vec![
-        Menu::new("bcr").items([
+        Menu::new(crate::APP_NAME).items([
             MenuItem::action(tr("设置"), Preferences),
             MenuItem::separator(),
-            MenuItem::action(tr("退出 bcr"), Quit),
+            MenuItem::action(tr("退出 DuetDiff"), Quit),
         ]),
         session,
         file,

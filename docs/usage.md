@@ -1,95 +1,95 @@
-# 命令行使用指南
+# DuetDiff 命令行使用指南
 
 安装和常用操作见 [README](../README.md)。本页保留较完整的命令示例；JSON、Python API 和任务清单见 [自动化指南](automation.md)。
 
-以下示例假定 `bcr` 已加入 PATH。带空格的路径需加引号；比较命令返回 `1` 表示发现差异，不一定是执行错误。`sync` 不带 `--dry-run` 会执行操作。
+以下示例假定 `duetdiff` 已加入 PATH。带空格的路径需加引号；比较命令返回 `1` 表示发现差异，不一定是执行错误。`sync` 不带 `--dry-run` 会执行操作。
 
 ## 常用命令示例
 
 ```bash
 # 多语言：--lang 或 BCR_LANG（zh/en/de/ja/ko/es/pt/ar/ru/fr）
-bcr --lang en diff old.rs new.rs
-BCR_LANG=de bcr compare src/ backup/ --summary
-bcr gui --lang ja old.rs new.rs
+duetdiff --lang en diff old.rs new.rs
+BCR_LANG=de duetdiff compare src/ backup/ --summary
+duetdiff gui --lang ja old.rs new.rs
 
 # 编码：--encoding 或 BCR_ENCODING（utf-8/utf-16le/gbk/big5/shift_jis 等，默认自动检测）
-bcr --encoding gbk diff 中文旧文件.txt 中文新文件.txt
-BCR_ENCODING=utf-16le bcr diff a.txt b.txt
+duetdiff --encoding gbk diff 中文旧文件.txt 中文新文件.txt
+BCR_ENCODING=utf-16le duetdiff diff a.txt b.txt
 
 # 显式指定文本文件大小上限（MB）
-bcr --max-size 128 diff big1.log big2.log
+duetdiff --max-size 128 diff big1.log big2.log
 
 # GUI 并排 Diff 视图（语法高亮 + 行内编辑）
-bcr gui old.rs new.rs
-bcr gui --ignore-whitespace old.rs new.rs
+duetdiff gui old.rs new.rs
+duetdiff gui --ignore-whitespace old.rs new.rs
 
 # 预览同步计划（不执行）
-bcr sync src/ backup/ --mode mirror --dry-run
+duetdiff sync src/ backup/ --mode mirror --dry-run
 
 # 单向更新（左→右）
-bcr sync src/ backup/ --mode update
+duetdiff sync src/ backup/ --mode update
 
 # 双向同步，内容级冲突检测
-bcr sync laptop/ nas/ --mode two-way --compare-content --summary
+duetdiff sync laptop/ nas/ --mode two-way --compare-content --summary
 
 # 三路合并（无冲突自动合并）
-bcr merge base.py left.py right.py -o merged.py
+duetdiff merge base.py left.py right.py -o merged.py
 
 # 冲突时输出标记块，退出码 1
 # <<<<<<< LEFT / ======= / >>>>>>> RIGHT
 
 # 作为 git mergetool 使用（需先配置，下文有示例）
-git mergetool --tool=bcr
+git mergetool --tool=duetdiff
 
 # 目录对比（快速模式）
-bcr compare old-dir new-dir
+duetdiff compare old-dir new-dir
 
 # 深度内容对比 + 统计
-bcr compare old-dir new-dir --compare-content --summary
+duetdiff compare old-dir new-dir --compare-content --summary
 
 # 排除 build 目录和日志，只看源码差异
-bcr compare src/ src-copy/ --exclude 'target/**' --exclude '*.log'
+duetdiff compare src/ src-copy/ --exclude 'target/**' --exclude '*.log'
 
 # 基本文本对比
-bcr diff old.rs new.rs
+duetdiff diff old.rs new.rs
 
 # 忽略空白 + 强制颜色
-bcr diff --ignore-whitespace --color=always old.rs new.rs
+duetdiff diff --ignore-whitespace --color=always old.rs new.rs
 
 # 语法高亮
-bcr diff --highlight old.rs new.rs
+duetdiff diff --highlight old.rs new.rs
 
 # stdin 对比
-printf 'a\nb\n' | bcr diff - new.txt -L stdin -L file
+printf 'a\nb\n' | duetdiff diff - new.txt -L stdin -L file
 
 # 十六进制对比（二进制文件，P1）
-bcr hex old.bin new.bin
-bcr hex old.bin new.bin --show-same
+duetdiff hex old.bin new.bin
+duetdiff hex old.bin new.bin --show-same
 
 # 目录对比 + 移动/重命名检测
-bcr compare old-dir new-dir
-bcr compare old-dir new-dir --detect-moves false
+duetdiff compare old-dir new-dir
+duetdiff compare old-dir new-dir --detect-moves false
 
 # 三路文件夹对比
-bcr compare3 base/ left/ right/
-bcr compare3 base/ left/ right/ --compare-content --summary
+duetdiff compare3 base/ left/ right/
+duetdiff compare3 base/ left/ right/ --compare-content --summary
 
 # CSV/表格对比
-bcr csv a.csv b.csv
-bcr csv a.csv b.csv --key id --summary
-bcr csv a.tsv b.tsv --delimiter '\t' --no-header
+duetdiff csv a.csv b.csv
+duetdiff csv a.csv b.csv --key id --summary
+duetdiff csv a.tsv b.tsv --delimiter '\t' --no-header
 
 # 导出 HTML 对比报告
-bcr compare old-dir new-dir --html report.html
+duetdiff compare old-dir new-dir --html report.html
 
 # 会话保存/复跑/删除
-bcr session save backup old-dir new-dir --compare-content --exclude 'target/**'
-bcr session list
-bcr session run backup
-bcr session delete backup
+duetdiff session save backup old-dir new-dir --compare-content --exclude 'target/**'
+duetdiff session list
+duetdiff session run backup
+duetdiff session delete backup
 
 # 作为 git difftool 使用
-git difftool --tool=bcr
+git difftool --tool=duetdiff
 ```
 
 ## 远程与归档
@@ -109,9 +109,9 @@ git difftool --tool=bcr
 | `svn://host/path` | SVN 仓库，只读 |
 
 ```bash
-bcr compare src/ 'zip://backup.zip' --compare-content
-bcr compare local/ 's3://my-bucket/backups' --compare-content
-bcr sync local/ 'sftp://alice@nas/srv' --mode update --dry-run
+duetdiff compare src/ 'zip://backup.zip' --compare-content
+duetdiff compare local/ 's3://my-bucket/backups' --compare-content
+duetdiff sync local/ 'sftp://alice@nas/srv' --mode update --dry-run
 ```
 
 S3 使用 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 和 `AWS_REGION`；兼容 S3 的服务可用 `AWS_ENDPOINT` 指定端点。OneDrive/Dropbox 使用 `BCR_ONEDRIVE_TOKEN` / `BCR_DROPBOX_TOKEN`，或在用户目录的 `.bcr-cloud.toml` 中配置：
@@ -131,22 +131,22 @@ ISO 需要外部 `7z` 或 `bsdtar`，SVN 需要 `svn`。tar.bz2、CAB、ISO、SV
 ## 目录快照与报告
 
 ```bash
-bcr snapshot backup/ -o before.bcr-snapshot.json
-bcr compare before.bcr-snapshot.json backup/ --compare-attrs
-bcr compare old/ new/ --html report.html --report-link-files --report-detail-files 0 --report-detail-kib 512
+duetdiff snapshot backup/ -o before.bcr-snapshot.json
+duetdiff compare before.bcr-snapshot.json backup/ --compare-attrs
+duetdiff compare old/ new/ --html report.html --report-link-files --report-detail-files 0 --report-detail-kib 512
 ```
 
 快照保存文件名、大小、修改时间和可用的文件属性，可作为文件夹比较的一侧。使用其他文件名时，在比较路径前加 `snapshot://`。报告的 `--report-detail-files 0` 会尝试为全部差异文件添加文本详情。
 
 ## Git 集成
 
-将以下内容加入 Git 配置后，可使用 `git difftool --tool=bcr` 和 `git mergetool --tool=bcr`：
+将以下内容加入 Git 配置后，可使用 `git difftool --tool=duetdiff` 和 `git mergetool --tool=duetdiff`：
 
 ```ini
-[difftool "bcr"]
-    cmd = bcr diff "$LOCAL" "$REMOTE" -L "$LOCAL" -L "$REMOTE"
+[difftool "duetdiff"]
+    cmd = duetdiff diff "$LOCAL" "$REMOTE" -L "$LOCAL" -L "$REMOTE"
 
-[mergetool "bcr"]
-    cmd = bcr merge "$BASE" "$LOCAL" "$REMOTE" -o "$MERGED"
+[mergetool "duetdiff"]
+    cmd = duetdiff merge "$BASE" "$LOCAL" "$REMOTE" -o "$MERGED"
     trustExitCode = false
 ```

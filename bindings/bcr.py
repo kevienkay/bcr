@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""bcr — Beyond Compare 风格文件对比工具的 Python 绑定(薄封装)。
+"""DuetDiff 文件比较工具的 Python 绑定。
 
 设计(见 docs/P27-python-binding-design.md):
 - 零第三方依赖(仅标准库 subprocess/json/dataclasses)
-- 通过 subprocess 调用 bcr CLI,解析 `--json` 契约输出
+- 通过 subprocess 调用 DuetDiff CLI,解析 `--json` 契约输出
 - 返回类型化 dataclass;字段缺失容错;时间自动转 datetime
 - 用法:
     import bcr
@@ -16,35 +16,36 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
-# bcr 可执行文件:环境变量 BCR_BIN 覆盖,默认 "bcr"(要求已加入 PATH)
-BCR_BIN = os.environ.get("BCR_BIN", "bcr")
+# 保留 BCR_BIN 覆盖和仅安装旧命令的环境。
+BCR_BIN = os.environ.get("BCR_BIN") or shutil.which("duetdiff") or "bcr"
 
 
 class Error(Exception):
-    """bcr 调用失败(退出码 2 / 无输出 / JSON 解析失败)。"""
+    """DuetDiff 调用失败(退出码 2 / 无输出 / JSON 解析失败)。"""
 
 
 def _run(args: list[str]) -> dict:
-    """执行 bcr 子命令并解析 JSON 契约输出。"""
+    """执行 DuetDiff 子命令并解析 JSON 契约输出。"""
     cmd = [BCR_BIN, *args, "--json"]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     except FileNotFoundError:
-        raise Error(f"找不到 bcr 可执行文件(设置 BCR_BIN 环境变量指向 bcr 二进制)") from None
+        raise Error(f"找不到 DuetDiff 可执行文件 {BCR_BIN}（可设置 BCR_BIN）") from None
     if not p.stdout.strip():
-        raise Error(p.stderr.strip() or f"bcr 无输出,退出码 {p.returncode}")
+        raise Error(p.stderr.strip() or f"DuetDiff 无输出,退出码 {p.returncode}")
     try:
         data = json.loads(p.stdout)
     except json.JSONDecodeError as e:
-        raise Error(f"bcr JSON 解析失败: {e}\nstdout: {p.stdout[:500]}") from None
+        raise Error(f"DuetDiff JSON 解析失败: {e}\nstdout: {p.stdout[:500]}") from None
     if not data.get("ok", False):
-        raise Error(data.get("error") or f"bcr 失败,退出码 {p.returncode}")
+        raise Error(data.get("error") or f"DuetDiff 失败,退出码 {p.returncode}")
     data["_exit"] = p.returncode
     return data
 
@@ -322,7 +323,7 @@ def sync(
 
 
 def run(args: list[str]) -> dict:
-    """底层透传:执行任意 bcr 子命令并返回解析后的 JSON dict。"""
+    """底层透传:执行任意 DuetDiff 子命令并返回解析后的 JSON dict。"""
     return _run(args)
 
 

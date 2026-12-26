@@ -40,11 +40,15 @@ mod vfs;
 use clap::{Parser, Subcommand};
 use std::io::IsTerminal;
 
+const APP_NAME: &str = "DuetDiff";
+const APP_ICON: &[u8] = include_bytes!("../assets/duetdiff/duetdiff-256.png");
+
 #[derive(Parser)]
 #[command(
-    name = "bcr",
+    name = "duetdiff",
+    display_name = APP_NAME,
     version,
-    about = "Beyond Compare 风格的文件对比工具（Rust 实现）",
+    about = env!("CARGO_PKG_DESCRIPTION"),
     arg_required_else_help = true
 )]
 struct Cli {
@@ -164,7 +168,8 @@ fn should_launch_gui(stdin_is_terminal: bool, console_procs: u32) -> bool {
     !stdin_is_terminal || console_procs <= 1
 }
 
-fn main() {
+/// Shared entry point for the duetdiff and bcr commands.
+pub fn run() {
     init_platform();
     // Windows 双击 exe（无参数 + 独立控制台）或 stdin 非终端（管道/重定向）→ 自动启动 GUI；
     // 终端里无参数仍打印帮助退出（保持 CLI 行为）。
@@ -230,10 +235,10 @@ fn main() {
             Ok(true) => 0,
             Ok(false) => gui::run(&args),
             Err(error) => {
-                eprintln!("bcr: {error}");
+                eprintln!("duetdiff: {error}");
                 #[cfg(windows)]
                 rfd::MessageDialog::new()
-                    .set_title("bcr")
+                    .set_title(APP_NAME)
                     .set_description(error.to_string())
                     .show();
                 2
@@ -247,6 +252,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_icon_decodes_at_packaged_size() {
+        let icon = image::load_from_memory(APP_ICON).unwrap();
+        assert_eq!((icon.width(), icon.height()), (256, 256));
+        assert!(icon.color().has_alpha());
+    }
 
     #[test]
     fn gui_launch_logic_covers_all_cases() {

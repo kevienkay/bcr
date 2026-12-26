@@ -120,19 +120,19 @@ pub fn run(args: &MergeArgs) -> i32 {
     let base = match read_input(&args.base) {
         Ok(s) => s,
         Err(ReadErr::Binary) => {
-            eprintln!("bcr: {}", fmt(Key::BinaryFile, &[&args.base]));
+            eprintln!("duetdiff: {}", fmt(Key::BinaryFile, &[&args.base]));
             return 2;
         }
         Err(ReadErr::TooLarge) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::FileTooLarge, &[&args.base, &max_size_mb()])
             );
             return 2;
         }
         Err(ReadErr::Io(e)) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::CannotRead, &[&args.base, &e.to_string()])
             );
             return 2;
@@ -141,19 +141,19 @@ pub fn run(args: &MergeArgs) -> i32 {
     let left = match read_input(&args.left) {
         Ok(s) => s,
         Err(ReadErr::Binary) => {
-            eprintln!("bcr: {}", fmt(Key::BinaryFile, &[&args.left]));
+            eprintln!("duetdiff: {}", fmt(Key::BinaryFile, &[&args.left]));
             return 2;
         }
         Err(ReadErr::TooLarge) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::FileTooLarge, &[&args.left, &max_size_mb()])
             );
             return 2;
         }
         Err(ReadErr::Io(e)) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::CannotRead, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -162,19 +162,19 @@ pub fn run(args: &MergeArgs) -> i32 {
     let right = match read_input(&args.right) {
         Ok(s) => s,
         Err(ReadErr::Binary) => {
-            eprintln!("bcr: {}", fmt(Key::BinaryFile, &[&args.right]));
+            eprintln!("duetdiff: {}", fmt(Key::BinaryFile, &[&args.right]));
             return 2;
         }
         Err(ReadErr::TooLarge) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::FileTooLarge, &[&args.right, &max_size_mb()])
             );
             return 2;
         }
         Err(ReadErr::Io(e)) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::CannotRead, &[&args.right, &e.to_string()])
             );
             return 2;
@@ -253,7 +253,10 @@ pub fn run(args: &MergeArgs) -> i32 {
             content.push_str(nl);
         }
         if let Err(e) = fs::write(Path::new(path), content) {
-            eprintln!("bcr: {}", fmt(Key::WriteFailed, &[path, &e.to_string()]));
+            eprintln!(
+                "duetdiff: {}",
+                fmt(Key::WriteFailed, &[path, &e.to_string()])
+            );
             return 2;
         }
     } else {

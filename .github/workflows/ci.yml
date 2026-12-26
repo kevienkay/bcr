@@ -88,7 +88,7 @@ jobs:
       - name: GUI smoke test
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then BIN="./target/release/bcr.exe"; else BIN="./target/release/bcr"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN="./target/release/duetdiff.exe"; else BIN="./target/release/duetdiff"; fi
           if [ "$RUNNER_OS" = "Linux" ]; then
             xvfb-run -a bash tests/gui_smoke.sh "$BIN"
           else
@@ -98,8 +98,10 @@ jobs:
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
-          name: bcr-${{ runner.os }}
+          name: DuetDiff-${{ runner.os }}
           path: |
+            target/release/duetdiff
+            target/release/duetdiff.exe
             target/release/bcr
             target/release/bcr.exe
           if-no-files-found: warn
@@ -115,7 +117,7 @@ jobs:
       - name: CLI smoke — i18n
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then BIN="./target/release/bcr.exe"; else BIN="./target/release/bcr"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN="./target/release/duetdiff.exe"; else BIN="./target/release/duetdiff"; fi
           "$BIN" --lang en diff Cargo.toml Cargo.lock || test $? -eq 1
           # compare 对不存在目录按设计返回 2；先捕获输出再 grep，避免 pipefail 误判失败
           OUT="$("$BIN" --lang de compare /nonexistent /nonexistent 2>&1 || true)"

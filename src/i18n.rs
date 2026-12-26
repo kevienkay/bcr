@@ -182,7 +182,7 @@ pub enum Key {
     SessionSaved,
     /// 会话写入失败: {}
     SessionWriteFailed,
-    /// 暂无会话（用 bcr session save <name> <left> <right> 保存）
+    /// 暂无会话（用 duetdiff session save <name> <left> <right> 保存）
     SessionEmpty,
     /// 会话不存在: {}
     SessionNotFound,
@@ -194,7 +194,7 @@ pub enum Key {
     ProfileSaved,
     /// Profile 写入失败: {}（P10）
     ProfileWriteFailed,
-    /// 暂无 Profile（用 bcr profile save <name> 保存）（P10）
+    /// 暂无 Profile（用 duetdiff profile save <name> 保存）（P10）
     ProfileEmpty,
     /// Profile 不存在: {}（P10）
     ProfileNotFound,
@@ -596,7 +596,7 @@ pub enum Key {
     MergeAllResolved,
     /// 打开 BASE…
     OpenBase,
-    /// bcr gui --merge BASE LEFT RIGHT\n或打开三路合并
+    /// duetdiff gui --merge BASE LEFT RIGHT\n或打开三路合并
     MergeEmpty,
     /// 已保存 {}（未解决冲突 {} 处，输出 git 风格冲突标记）
     MergeSaved,
@@ -1023,9 +1023,9 @@ pub enum Key {
     GitUsage,
     /// 退出码与 git 兼容（0=无差异/无冲突，1=有差异/冲突，2=错误）
     GitExit,
-    /// bcr GUI — 并排 Diff / 目录对比 / 三路合并\n\n打开文件对比，或将文件/目录拖入窗口
+    /// DuetDiff GUI — 并排 Diff / 目录对比 / 三路合并\n\n打开文件对比，或将文件/目录拖入窗口
     MainHint,
-    /// bcr — 对比工具
+    /// DuetDiff — 对比工具
     WinTitle,
     /// bcr: GUI 启动失败: {}
     GuiFail,

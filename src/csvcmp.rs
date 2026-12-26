@@ -1,6 +1,6 @@
 //! CSV/表格对比（P7：结构化数据 diff）。
 //!
-//! `bcr csv LEFT RIGHT`：解析两个 CSV 文件（RFC 4180 子集），按主键对齐
+//! `duetdiff csv LEFT RIGHT`：解析两个 CSV 文件（RFC 4180 子集），按主键对齐
 //! 行后逐列对比，输出行级状态与列级差异。支持：
 //! - `--key <列名|列号>`：按指定列对齐（类似数据库 join）；缺省按行号对齐
 //! - `--delimiter <字符>`：自定义分隔符（默认逗号，支持 `\t` 制表符）
@@ -512,7 +512,10 @@ pub fn run(args: &CsvArgs) -> i32 {
         "\\t" | "tab" => '\t',
         s if s.chars().count() == 1 => s.chars().next().unwrap(),
         _ => {
-            eprintln!("bcr: {}", fmt(Key::CsvBadDelimiter, &[&args.delimiter]));
+            eprintln!(
+                "duetdiff: {}",
+                fmt(Key::CsvBadDelimiter, &[&args.delimiter])
+            );
             return 2;
         }
     };
@@ -520,7 +523,7 @@ pub fn run(args: &CsvArgs) -> i32 {
     let read = |p: &str| match std::fs::read_to_string(p) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::CannotRead, &[p, &e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::CannotRead, &[p, &e.to_string()]));
             std::process::exit(2);
         }
     };

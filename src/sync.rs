@@ -673,14 +673,14 @@ pub fn run(args: &SyncArgs) -> i32 {
     let src_vfs = match vfs::open(src) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::OpenFailed, &[src, &e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::OpenFailed, &[src, &e.to_string()]));
             return 2;
         }
     };
     let dst_vfs = match vfs::open(dst) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::OpenFailed, &[dst, &e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::OpenFailed, &[dst, &e.to_string()]));
             return 2;
         }
     };
@@ -688,7 +688,7 @@ pub fn run(args: &SyncArgs) -> i32 {
     let filter = match Filter::new(&args.includes, &args.excludes) {
         Ok(f) => f.set_follow_symlinks(args.follow_symlinks),
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::FilterError, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::FilterError, &[&e.to_string()]));
             return 2;
         }
     };
@@ -715,7 +715,7 @@ pub fn run(args: &SyncArgs) -> i32 {
                     .unwrap_or_default()
                 );
             }
-            eprintln!("bcr: {}", e);
+            eprintln!("duetdiff: {}", e);
             return 2;
         }
     };
@@ -755,7 +755,7 @@ pub fn run(args: &SyncArgs) -> i32 {
                 emit(fmt(Key::TagCopy, &[rel, &to.describe()]));
                 if !args.dry_run {
                     if let Some(e) = execute_op(p, src_vfs.as_ref(), dst_vfs.as_ref()) {
-                        eprintln!("bcr: {}", fmt(Key::CopyFailed, &[rel, &e]));
+                        eprintln!("duetdiff: {}", fmt(Key::CopyFailed, &[rel, &e]));
                         n_error += 1;
                     }
                 }
@@ -765,7 +765,7 @@ pub fn run(args: &SyncArgs) -> i32 {
                 emit(fmt(Key::TagDelete, &[rel]));
                 if !args.dry_run {
                     if let Some(e) = execute_op(p, src_vfs.as_ref(), dst_vfs.as_ref()) {
-                        eprintln!("bcr: {}", fmt(Key::DeleteFailed, &[rel, &e]));
+                        eprintln!("duetdiff: {}", fmt(Key::DeleteFailed, &[rel, &e]));
                         n_error += 1;
                     }
                 }
@@ -775,7 +775,7 @@ pub fn run(args: &SyncArgs) -> i32 {
                 emit(fmt(Key::TagRename, &[from, to]));
                 if !args.dry_run {
                     if let Some(e) = execute_op(p, src_vfs.as_ref(), dst_vfs.as_ref()) {
-                        eprintln!("bcr: {}", fmt(Key::RenameFailed, &[from, to, &e]));
+                        eprintln!("duetdiff: {}", fmt(Key::RenameFailed, &[from, to, &e]));
                         n_error += 1;
                     }
                 }
@@ -786,7 +786,7 @@ pub fn run(args: &SyncArgs) -> i32 {
                 if !args.dry_run {
                     // 非空目录删除失败可忽略（残留文件已被单独处理）
                     if let Some(e) = execute_op(p, src_vfs.as_ref(), dst_vfs.as_ref()) {
-                        eprintln!("bcr: {}", fmt(Key::RmDirFailed, &[rel, &e]));
+                        eprintln!("duetdiff: {}", fmt(Key::RmDirFailed, &[rel, &e]));
                         n_error += 1;
                     }
                 }

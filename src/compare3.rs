@@ -1,6 +1,6 @@
 //! 三路文件夹对比（P6：Folder Compare 3-way）。
 //!
-//! `bcr compare3 BASE LEFT RIGHT`：对比三个目录树，对每个相对路径
+//! `duetdiff compare3 BASE LEFT RIGHT`：对比三个目录树，对每个相对路径
 //! 输出三路状态（类似 Beyond Compare 的三路文件夹对比）。每个文件的
 //! 状态基于 base/left/right 三者的存在性与内容：
 //! - [S]  三处相同
@@ -338,7 +338,7 @@ pub fn run(args: &Compare3Args) -> i32 {
         ("right", &args.right),
     ] {
         if !vfs::is_remote(p) && !std::path::Path::new(p).is_dir() {
-            eprintln!("bcr: {} ({label})", fmt(Key::NotDir, &[p]));
+            eprintln!("duetdiff: {} ({label})", fmt(Key::NotDir, &[p]));
             return 2;
         }
     }
@@ -346,7 +346,7 @@ pub fn run(args: &Compare3Args) -> i32 {
     let filter = match Filter::new(&args.includes, &args.excludes) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::FilterError, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::FilterError, &[&e.to_string()]));
             return 2;
         }
     };
@@ -355,7 +355,7 @@ pub fn run(args: &Compare3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.base, &e.to_string()])
             );
             return 2;
@@ -365,7 +365,7 @@ pub fn run(args: &Compare3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -375,7 +375,7 @@ pub fn run(args: &Compare3Args) -> i32 {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::OpenFailed, &[&args.right, &e.to_string()])
             );
             return 2;
@@ -402,7 +402,7 @@ pub fn run(args: &Compare3Args) -> i32 {
                     .unwrap_or_default()
                 );
             }
-            eprintln!("bcr: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
+            eprintln!("duetdiff: {}", fmt(Key::ScanFailed, &[&e.to_string()]));
             return 2;
         }
     };

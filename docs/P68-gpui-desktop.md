@@ -1,4 +1,4 @@
-# GPUI 桌面版
+# DuetDiff 桌面版（GPUI）
 
 仓库根目录的 `rust-toolchain.toml` 固定 Rust 1.100.1。使用 rustup 的环境可以直接运行以下命令。
 
@@ -25,7 +25,7 @@ cargo run --locked -- gui --workspace workspace.toml
 
 在“会话设置”选中一条仅左侧和一条仅右侧的记录，即可建立或解除手动配对。用 `txt=md; jpg=jpeg` 按扩展名配对同目录内的同名文件，也可用 `Apples*=Bananas*` 按文件名配对。大小按字节填写，最近修改按天填写，Unix 所有者和组使用 UID 和 GID。Windows 属性筛选接受十进制或 `0x` 掩码。文件类型可填 `file` 或 `link`。有一侧满足条件时会保留整个文件对。同步按两侧的实际路径处理文件。启用这些规则时，镜像会保留空目录。
 
-macOS 可从 Finder 的“打开方式”选择 bcr。Windows MSI 在文件和文件夹的经典右键菜单中提供 “Open in bcr”“Select Left in bcr” 和 “Compare with Left in bcr”。Linux 的桌面入口可接收选中的本地文件，对多选按顺序两两建标签。也可以运行 `bcr gui --open LEFT RIGHT`。
+macOS 可从 Finder 的“打开方式”选择 DuetDiff。Windows MSI 在文件和文件夹的经典右键菜单中提供 “Open in DuetDiff”“Select Left in DuetDiff” 和 “Compare with Left in DuetDiff”。Linux 的桌面入口可接收选中的本地文件，对多选按顺序两两建标签。也可以运行 `duetdiff gui --open LEFT RIGHT`。
 
 | 操作 | 快捷键 |
 | --- | --- |

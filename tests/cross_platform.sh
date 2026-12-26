@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# bcr 跨平台专项测试：CRLF 换行、文件名大小写、路径分隔符、merge 换行风格
+# DuetDiff 跨平台专项测试：CRLF 换行、文件名大小写、路径分隔符、merge 换行风格
 # 三端运行：Linux/macOS 原生 bash，Windows 用 Git Bash（shell: bash）
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/target/release/bcr"
-if [ ! -x "$BIN" ] && [ -x "$ROOT/target/release/bcr.exe" ]; then
-  BIN="$ROOT/target/release/bcr.exe"
+BIN="$ROOT/target/release/duetdiff"
+if [ ! -x "$BIN" ] && [ -x "$ROOT/target/release/duetdiff.exe" ]; then
+  BIN="$ROOT/target/release/duetdiff.exe"
 fi
 if [ ! -x "$BIN" ]; then
   echo "== 构建 release 二进制 =="

@@ -74,7 +74,7 @@ pub fn run(args: &DiffArgs) -> i32 {
         let tools = crate::external::ExternalTools::load();
         let Some(tpl) = tools.command_for(&args.left) else {
             eprintln!(
-                "bcr: 未找到 {} 的外部对比工具配置（~/.bcr-external.toml [tools] 表，如 \"docx\" = \"soffice --diff {{left}} {{right}}\"）",
+                "duetdiff: 未找到 {} 的外部对比工具配置（~/.bcr-external.toml [tools] 表，如 \"docx\" = \"soffice --diff {{left}} {{right}}\"）",
                 std::path::Path::new(&args.left)
                     .extension()
                     .map(|e| e.to_string_lossy().into_owned())
@@ -85,7 +85,7 @@ pub fn run(args: &DiffArgs) -> i32 {
         return match crate::external::ExternalTools::run(tpl, &args.left, &args.right) {
             Some(code) => code,
             None => {
-                eprintln!("bcr: 外部命令启动失败：{}", tpl);
+                eprintln!("duetdiff: 外部命令启动失败：{}", tpl);
                 2
             }
         };
@@ -100,19 +100,19 @@ pub fn run(args: &DiffArgs) -> i32 {
     let left_raw = match read_input(&args.left) {
         Ok(s) => s,
         Err(ReadErr::Binary) => {
-            eprintln!("bcr: {}", fmt(Key::BinaryFile, &[&args.left]));
+            eprintln!("duetdiff: {}", fmt(Key::BinaryFile, &[&args.left]));
             return 2;
         }
         Err(ReadErr::TooLarge) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::FileTooLarge, &[&args.left, &max_size_mb()])
             );
             return 2;
         }
         Err(ReadErr::Io(e)) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::CannotRead, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -121,19 +121,19 @@ pub fn run(args: &DiffArgs) -> i32 {
     let right_raw = match read_input(&args.right) {
         Ok(s) => s,
         Err(ReadErr::Binary) => {
-            eprintln!("bcr: {}", fmt(Key::BinaryFile, &[&args.right]));
+            eprintln!("duetdiff: {}", fmt(Key::BinaryFile, &[&args.right]));
             return 2;
         }
         Err(ReadErr::TooLarge) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::FileTooLarge, &[&args.right, &max_size_mb()])
             );
             return 2;
         }
         Err(ReadErr::Io(e)) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 fmt(Key::CannotRead, &[&args.right, &e.to_string()])
             );
             return 2;
@@ -189,7 +189,7 @@ pub fn run(args: &DiffArgs) -> i32 {
         match regex::Regex::new(p) {
             Ok(re) => ignore_lines.push(re),
             Err(e) => {
-                eprintln!("bcr: 内容过滤正则无效: {p} ({e})");
+                eprintln!("duetdiff: 内容过滤正则无效: {p} ({e})");
                 return 2;
             }
         }
@@ -292,7 +292,7 @@ fn merge_profile(args: &DiffArgs) -> DiffArgs {
     };
     let Ok(p) = crate::profile::get(name) else {
         eprintln!(
-            "bcr: {}",
+            "duetdiff: {}",
             crate::i18n::fmt(crate::i18n::Key::ProfileNotFound, &[name])
         );
         std::process::exit(2);

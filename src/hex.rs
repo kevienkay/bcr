@@ -39,7 +39,7 @@ pub fn run(args: &HexArgs) -> i32 {
         Ok(f) => BufReader::new(f),
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 crate::i18n::fmt(crate::i18n::Key::CannotRead, &[&args.left, &e.to_string()])
             );
             return 2;
@@ -49,7 +49,7 @@ pub fn run(args: &HexArgs) -> i32 {
         Ok(f) => BufReader::new(f),
         Err(e) => {
             eprintln!(
-                "bcr: {}",
+                "duetdiff: {}",
                 crate::i18n::fmt(crate::i18n::Key::CannotRead, &[&args.right, &e.to_string()])
             );
             return 2;

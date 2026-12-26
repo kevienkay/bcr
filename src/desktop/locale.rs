@@ -24,7 +24,7 @@ pub(super) fn tr(label: &'static str) -> &'static str {
         "文件夹同步" => Key::SessionSync,
         "更多" => Key::MoreTools,
         "比较" => Key::CompareMenu,
-        "退出 bcr" => Key::QuitApp,
+        "退出 DuetDiff" => Key::QuitApp,
         "没有匹配的项目" => Key::NoResults,
         "忽略 CRLF 差异" => Key::SettingsIgnoreCrlf,
         "恢复默认设置" => Key::MenuResetDefaults,

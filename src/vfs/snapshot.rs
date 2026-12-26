@@ -212,7 +212,7 @@ pub(crate) fn run(args: &SnapshotArgs) -> i32 {
     {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("bcr: {error}");
+            eprintln!("duetdiff: {error}");
             2
         }
     }

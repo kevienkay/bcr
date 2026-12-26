@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# P30: macOS 安装包打包 — 生成 bcr.app 结构并用 hdiutil 制作 dmg。
+# P30: macOS 安装包打包 — 生成 DuetDiff.app 结构并用 hdiutil 制作 dmg。
 #
 # 用法:
 #   scripts/package-macos.sh [release二进制路径] [输出目录]
-#   默认: target/release/bcr  →  dist/
+#   默认: target/release/duetdiff  →  dist/
 #
-# 产物: dist/bcr-<ver>-macos-arm64.dmg
+# 产物: dist/DuetDiff-<ver>-macos-arm64.dmg
 set -euo pipefail
 
-BIN="${1:-target/release/bcr}"
+BIN="${1:-target/release/duetdiff}"
 OUT_DIR="${2:-dist}"
 VER="${BCR_VERSION:-$(grep '^version' Cargo.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')}"
 ARCH="$(uname -m | sed 's/arm64/arm64/; s/x86_64/x86_64/')"
@@ -18,12 +18,12 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-APP="$OUT_DIR/bcr.app"
-DMG="$OUT_DIR/bcr-${VER}-macos-${ARCH}.dmg"
-STAGING="$OUT_DIR/staging"
-
-rm -rf "$APP" "$STAGING"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$STAGING"
+mkdir -p "$OUT_DIR"
+STAGING="$(mktemp -d "$OUT_DIR/duetdiff.XXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+APP="$STAGING/DuetDiff.app"
+DMG="$OUT_DIR/DuetDiff-${VER}-macos-${ARCH}.dmg"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # Info.plist（GPUI 应用无需特殊能力，最小 Bundle 即可双击启动）
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -32,21 +32,21 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>bcr</string>
+  <string>DuetDiff</string>
   <key>CFBundleDisplayName</key>
-  <string>bcr</string>
+  <string>DuetDiff</string>
   <key>CFBundleIdentifier</key>
-  <string>com.bcr.app</string>
+  <string>com.duetdiff.app</string>
   <key>CFBundleVersion</key>
   <string>${VER}</string>
   <key>CFBundleShortVersionString</key>
   <string>${VER}</string>
   <key>CFBundleExecutable</key>
-  <string>bcr</string>
+  <string>duetdiff</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleIconFile</key>
-  <string>bcr</string>
+  <string>DuetDiff</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
@@ -71,34 +71,29 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-cp "$BIN" "$APP/Contents/MacOS/bcr"
-chmod +x "$APP/Contents/MacOS/bcr"
+cp "$BIN" "$APP/Contents/MacOS/duetdiff"
+chmod +x "$APP/Contents/MacOS/duetdiff"
 
-# 应用图标（存在时拷贝 icns 到 Resources）
-if [ -f "assets/bcr.icns" ]; then
-  cp "assets/bcr.icns" "$APP/Contents/Resources/bcr.icns"
-fi
+ln -s duetdiff "$APP/Contents/MacOS/bcr"
+cp assets/duetdiff/duetdiff.icns "$APP/Contents/Resources/DuetDiff.icns"
 
-# ad-hoc 签名（Gatekeeper 必需）：无开发者证书时用 - 签名，
-# 避免 macOS 报“已损坏，无法打开”（未签名 .app 会被 Gatekeeper 拦截）
+# 本地临时签名，不含 Developer ID 公证。
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP"
   echo "✓ ad-hoc 签名完成"
-  codesign --verify --deep --strict "$APP" || echo "警告: codesign 验证未通过" >&2
+  codesign --verify --deep --strict "$APP"
 else
   echo "警告: 未找到 codesign，跳过签名" >&2
 fi
 
 # 链接动态库（本机 rustls/aws-lc 通常静态链接，无需 dylib 拷贝；若依赖外部 dylib 会失败时提示）
-if otool -L "$APP/Contents/MacOS/bcr" 2>/dev/null | grep -qE '^\s+/[^/]*(lib|\.dylib)' &&
-   ! otool -L "$APP/Contents/MacOS/bcr" 2>/dev/null | grep -qE '/System/|/usr/lib/'; then
+if otool -L "$APP/Contents/MacOS/duetdiff" 2>/dev/null | grep -qE '^\s+/[^/]*(lib|\.dylib)' &&
+   ! otool -L "$APP/Contents/MacOS/duetdiff" 2>/dev/null | grep -qE '/System/|/usr/lib/'; then
   echo "警告: 存在非系统动态库依赖，dmg 可能无法在其他机器运行" >&2
 fi
 
-# dmg: 先放一个 Applications 快捷方式（可选，保持简单仅含 .app）
-cp -R "$APP" "$STAGING/"
-hdiutil create -volname "bcr ${VER}" -srcfolder "$STAGING" -ov -format UDZO "$DMG" >/dev/null
-rm -rf "$STAGING" "$APP"   # 只保留 dmg，避免 .app 目录混入产物
+ln -s /Applications "$STAGING/Applications"
+hdiutil create -volname "DuetDiff ${VER}" -srcfolder "$STAGING" -ov -format UDZO "$DMG" >/dev/null
 
 echo "✓ $DMG"
 echo "  $(du -h "$DMG" | cut -f1)"

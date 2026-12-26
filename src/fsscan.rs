@@ -290,7 +290,7 @@ pub fn scan(root: &Path, filter: &Filter) -> io::Result<BTreeMap<String, FileMet
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
-                eprintln!("bcr: 扫描警告: {err}");
+                eprintln!("duetdiff: 扫描警告: {err}");
                 continue;
             }
         };
@@ -312,7 +312,7 @@ pub fn scan(root: &Path, filter: &Filter) -> io::Result<BTreeMap<String, FileMet
             match std::fs::symlink_metadata(entry.path()) {
                 Ok(m) => m,
                 Err(err) => {
-                    eprintln!("bcr: 元数据读取失败 {rel_str}: {err}");
+                    eprintln!("duetdiff: 元数据读取失败 {rel_str}: {err}");
                     continue;
                 }
             }
@@ -320,7 +320,7 @@ pub fn scan(root: &Path, filter: &Filter) -> io::Result<BTreeMap<String, FileMet
             match entry.metadata() {
                 Ok(m) => m,
                 Err(err) => {
-                    eprintln!("bcr: 元数据读取失败 {rel_str}: {err}");
+                    eprintln!("duetdiff: 元数据读取失败 {rel_str}: {err}");
                     continue;
                 }
             }
@@ -405,7 +405,7 @@ pub fn scan_dirs(root: &Path, filter: &Filter) -> io::Result<BTreeSet<String>> {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
-                eprintln!("bcr: 扫描警告: {err}");
+                eprintln!("duetdiff: 扫描警告: {err}");
                 continue;
             }
         };

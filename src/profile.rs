@@ -59,13 +59,13 @@ pub struct ProfileArgs {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum ProfileCmd {
-    /// 保存规则为 Profile：bcr profile save <name> [选项]
+    /// 保存规则为 Profile：duetdiff profile save <name> [选项]
     Save(SaveProfileArgs),
     /// 列出全部 Profile
     List,
-    /// 导出 Profile 为独立文件（迁移/分享）：bcr profile export <name> <file>
+    /// 导出 Profile 为独立文件（迁移/分享）：duetdiff profile export <name> <file>
     Export(ExportProfileArgs),
-    /// 从文件导入 Profile：bcr profile import <file> [--name <name>]
+    /// 从文件导入 Profile：duetdiff profile import <file> [--name <name>]
     Import(ImportProfileArgs),
     /// 删除 Profile
     Delete(DeleteProfileArgs),
@@ -117,7 +117,7 @@ pub struct ExportProfileArgs {
 
 #[derive(Args, Debug)]
 pub struct ImportProfileArgs {
-    /// 输入文件路径（bcr profile export 生成的 .toml）
+    /// 输入文件路径（duetdiff profile export 生成的 .toml）
     pub file: String,
     /// 导入后的名字（缺省用文件内的 name 字段；无则用文件名）
     #[arg(long)]
@@ -169,7 +169,7 @@ pub fn run(args: &ProfileArgs) -> i32 {
 fn run_save(a: &SaveProfileArgs) -> i32 {
     let mut all = load();
     if all.profiles.contains_key(&a.name) {
-        eprintln!("bcr: {}", fmt(Key::ProfileExists, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::ProfileExists, &[&a.name]));
         return 2;
     }
     all.profiles.insert(
@@ -191,7 +191,7 @@ fn run_save(a: &SaveProfileArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::ProfileWriteFailed, &[&e]));
+            eprintln!("duetdiff: {}", fmt(Key::ProfileWriteFailed, &[&e]));
             2
         }
     }
@@ -242,7 +242,7 @@ fn run_list() -> i32 {
 fn run_delete(a: &DeleteProfileArgs) -> i32 {
     let mut all = load();
     if all.profiles.remove(&a.name).is_none() {
-        eprintln!("bcr: {}", fmt(Key::ProfileNotFound, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::ProfileNotFound, &[&a.name]));
         return 2;
     }
     match save_all(&all) {
@@ -251,7 +251,7 @@ fn run_delete(a: &DeleteProfileArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::ProfileWriteFailed, &[&e]));
+            eprintln!("duetdiff: {}", fmt(Key::ProfileWriteFailed, &[&e]));
             2
         }
     }
@@ -261,7 +261,7 @@ fn run_delete(a: &DeleteProfileArgs) -> i32 {
 fn run_export(a: &ExportProfileArgs) -> i32 {
     let all = load();
     let Some(p) = all.profiles.get(&a.name) else {
-        eprintln!("bcr: {}", fmt(Key::ProfileNotFound, &[&a.name]));
+        eprintln!("duetdiff: {}", fmt(Key::ProfileNotFound, &[&a.name]));
         return 2;
     };
     let doc = format!(
@@ -275,7 +275,7 @@ fn run_export(a: &ExportProfileArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: 导出失败: {}", e);
+            eprintln!("duetdiff: 导出失败: {}", e);
             2
         }
     }
@@ -286,7 +286,7 @@ fn run_import(a: &ImportProfileArgs) -> i32 {
     let content = match std::fs::read_to_string(&a.file) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("bcr: 读取 {} 失败: {}", a.file, e);
+            eprintln!("duetdiff: 读取 {} 失败: {}", a.file, e);
             return 2;
         }
     };
@@ -309,7 +309,7 @@ fn run_import(a: &ImportProfileArgs) -> i32 {
             match toml::from_str(&content) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("bcr: 解析 {} 失败: {}", a.file, e);
+                    eprintln!("duetdiff: 解析 {} 失败: {}", a.file, e);
                     return 2;
                 }
             }
@@ -334,14 +334,14 @@ fn run_import(a: &ImportProfileArgs) -> i32 {
         match toml::from_str(&stripped) {
             Ok(p) => profile = p,
             Err(e) => {
-                eprintln!("bcr: 解析 {} 失败: {}", a.file, e);
+                eprintln!("duetdiff: 解析 {} 失败: {}", a.file, e);
                 return 2;
             }
         }
     }
     let mut all = load();
     if all.profiles.contains_key(&name) {
-        eprintln!("bcr: {}", fmt(Key::ProfileExists, &[&name]));
+        eprintln!("duetdiff: {}", fmt(Key::ProfileExists, &[&name]));
         return 2;
     }
     all.profiles.insert(name.clone(), profile);
@@ -351,7 +351,7 @@ fn run_import(a: &ImportProfileArgs) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("bcr: {}", fmt(Key::ProfileWriteFailed, &[&e]));
+            eprintln!("duetdiff: {}", fmt(Key::ProfileWriteFailed, &[&e]));
             2
         }
     }

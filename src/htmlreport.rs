@@ -132,7 +132,7 @@ pub(crate) fn render_html_details(
         if let Ok(tpl) = std::fs::read_to_string(tpl_path) {
             let has_details = tpl.contains("{{DETAILS}}");
             let mut rendered = tpl
-                .replace("{{TITLE}}", "📊 bcr 对比报告")
+                .replace("{{TITLE}}", "📊 DuetDiff 对比报告")
                 .replace("{{SUBTITLE}}", &format!("{left} ↔ {right}"))
                 .replace("{{SUMMARY}}", &summary)
                 .replace("{{ROWS}}", &rows)
@@ -154,7 +154,7 @@ pub(crate) fn render_html_details(
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>bcr 对比报告: {left} ↔ {right}</title>
+<title>DuetDiff 对比报告: {left} ↔ {right}</title>
 <style>
 body {{ font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 24px; color: #222; }}
 h1 {{ font-size: 20px; margin-bottom: 4px; }}
@@ -180,7 +180,7 @@ td.size {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12p
 </style>
 </head>
 <body>
-<h1>📊 bcr 对比报告</h1>
+<h1>📊 DuetDiff 对比报告</h1>
 <h2>{left} ↔ {right}</h2>
 {summary}
 <table>
@@ -188,7 +188,7 @@ td.size {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12p
 <tbody>{rows}</tbody>
 </table>
 {details}
-<div class="footer">生成于 {generated_at} · bcr {version}</div>
+<div class="footer">生成于 {generated_at} · DuetDiff {version}</div>
 </body>
 </html>"#,
         summary = summary,
@@ -384,7 +384,7 @@ mod tests {
             Some(tpl.to_str().unwrap()),
             false,
         );
-        assert!(html.contains("📊 bcr 对比报告"));
+        assert!(html.contains("📊 DuetDiff 对比报告"));
         assert!(html.contains("/a ↔ /b"));
         assert!(html.contains("class=\"summary\""));
         assert!(html.contains("only_l.txt"));

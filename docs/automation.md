@@ -1,15 +1,15 @@
-# bcr 自动化指南
+# DuetDiff 自动化指南
 
 > P27 自动化方案 v3（已确认路线）：**不发明脚本语言**。
-> bcr 输出稳定的版本化 JSON 契约，自动化逻辑用 Python 编写，
+> DuetDiff 输出稳定的版本化 JSON 契约，自动化逻辑用 Python 编写，
 > 通过官方薄封装 `bcr.py`（subprocess + JSON）调用；
-> 不想写代码的简单场景用纯数据任务清单 `bcr task`。
+> 不想写代码的简单场景用纯数据任务清单 `duetdiff task`。
 
 配套设计文档：`docs/P27-python-binding-design.md`（方案 v3）、`docs/P27-script-engine-design.md`（早期方案，已弃用）。
 
 ```
 ┌──────────────┐   subprocess    ┌──────────────────────┐   JSON 契约   ┌────────────┐
-│  Python 脚本  │ ──────────────► │  bcr CLI(现有)        │ ────────────► │  用户逻辑   │
+│  Python 脚本  │ ──────────────► │  DuetDiff CLI(现有)        │ ────────────► │  用户逻辑   │
 │  (用户编写)    │   bcr.py 封装   │  compare/sync/report  │   stdout 输出  │  if/for/   │
 └──────────────┘                └──────────────────────┘               │  异常处理   │
                                                                         └────────────┘
@@ -17,13 +17,13 @@
 
 ## 1. 快速上手
 
-### 1.1 安装 bcr 二进制
+### 1.1 安装 duetdiff 二进制
 
 从 GitHub Releases 下载对应平台二进制，或 `cargo install --path .`。
-确保 `bcr` 在 PATH 中；不在 PATH 时用环境变量指定：
+确保 `duetdiff` 在 PATH 中；不在 PATH 时用环境变量指定：
 
 ```bash
-export BCR_BIN=/path/to/bcr
+export BCR_BIN=/path/to/duetdiff
 ```
 
 ### 1.2 使用 bcr.py
@@ -63,15 +63,15 @@ for e in r.differences:      # 仅差异条目
 ```
 
 ```bash
-bcr task check tasks/nightly.json   # 只校验，不执行
-bcr task run tasks/nightly.json     # 执行（遇错即停）
-bcr task run tasks/nightly.json --dry-run   # 只打印步骤
+duetdiff task check tasks/nightly.json   # 只校验，不执行
+duetdiff task run tasks/nightly.json     # 执行（遇错即停）
+duetdiff task run tasks/nightly.json --dry-run   # 只打印步骤
 ```
 
 ## 2. JSON 契约
 
 所有支持的命令加 `--json` 后，stdout **只输出一个 JSON 对象**（人类可读错误走 stderr），
-schema 版本化，外部脚本不因 bcr 升级而崩。退出码保持 CLI 语义：`0` 无差异、`1` 有差异、`2` 错误。
+schema 版本化，外部脚本不因 DuetDiff 升级而崩。退出码保持 CLI 语义：`0` 无差异、`1` 有差异、`2` 错误。
 
 ### 2.1 通用信封（所有命令）
 
@@ -235,7 +235,7 @@ schema 版本化，外部脚本不因 bcr 升级而崩。退出码保持 CLI 语
 ## 3. bcr.py Python 绑定
 
 单文件 `bindings/bcr.py`，仅标准库（`subprocess`/`json`/`dataclasses`），Python ≥ 3.9，零第三方依赖。
-`BCR_BIN` 环境变量覆盖可执行文件路径（默认 `bcr`）。
+`BCR_BIN` 环境变量覆盖可执行文件路径（默认优先使用 `duetdiff`，找不到时回退到 `bcr`）。
 
 ### 3.1 目录/文件对比
 
@@ -330,7 +330,7 @@ ImgResult(left_size, right_size, size_differs, diff_pixels, total_pixels,
 - 字段缺失容错：JSON 缺字段给默认值，新版本加字段不破坏旧脚本
 - 失败抛 `bcr.Error`（含 stderr 文本）
 
-## 4. 任务清单（bcr task）
+## 4. 任务清单（duetdiff task）
 
 纯数据清单（JSON 或 TOML），适合**不想写 Python 的简单场景**。无表达式/循环/分支，
 动态变量仅字符串替换。复杂逻辑请用 bcr.py。
@@ -357,7 +357,7 @@ ImgResult(left_size, right_size, size_differs, diff_pixels, total_pixels,
 | `%time%` | 时间 `HH:MM:SS` |
 | `%fn_time%` | 文件名安全时间 `HH-MM-SS` |
 | `%env:VAR%` | 环境变量 |
-| `%1`–`%9` | 命令行位置参数（`bcr task run file.json -- a b c`） |
+| `%1`–`%9` | 命令行位置参数（`duetdiff task run file.json -- a b c`） |
 
 ### 4.3 执行语义
 
@@ -388,7 +388,7 @@ output = "report-%date%.txt"
 ### 4.5 校验
 
 ```bash
-bcr task check tasks/nightly.toml   # schema/命令/必需参数校验，不执行
+duetdiff task check tasks/nightly.toml   # schema/命令/必需参数校验，不执行
 ```
 
 ## 5. 场景示例
@@ -448,7 +448,7 @@ if r.has_differences:
 
 ## 6. 分发
 
-- `bindings/bcr.py` 单文件随仓库提供，复制即用；`BCR_BIN` 指向 bcr 二进制
+- `bindings/bcr.py` 单文件随仓库提供，复制即用；`BCR_BIN` 指向 duetdiff 二进制
 - 可选 `pip install ./bindings`（pyproject.toml 打包，纯 Python，无依赖）
 - Windows 下 `subprocess` 同样工作（CLI 三平台一致）
 
