@@ -109,10 +109,11 @@ fn read_key(key: &RegKey, path: &str, depth: usize, text: &mut String) -> Result
         };
         write!(text, "{name} · {:?} = ", value.vtype)?;
         if value.vtype == REG_SZ || value.vtype == REG_EXPAND_SZ || value.vtype == REG_MULTI_SZ {
-            let words = value
-                .bytes
-                .chunks_exact(2)
-                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            let (pairs, _) = value.bytes.as_chunks::<2>();
+            let words = pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>();
             match String::from_utf16(&words) {
                 Ok(value) => write!(text, "{value:?}")?,
