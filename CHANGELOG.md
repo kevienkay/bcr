@@ -6,6 +6,8 @@ DuetDiff（原 bcr）是一款文件比较、合并与目录同步工具。本�
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### DuetDiff 名称和图标
 
 - 桌面主页、原生菜单、报告和三平台安装包启用 DuetDiff 名称与蓝橙双 D 图标。
@@ -429,6 +431,7 @@ DuetDiff（原 bcr）是一款文件比较、合并与目录同步工具。本�
 - docs/P27-python-binding-design.md：自动化方案 v3 设计稿
 - docs/automation.md：自动化指南（JSON 契约参考 + bcr.py API + 任务清单 + 场景示例）
 
+[0.4.0]: https://github.com/kevienkay/bcr/releases/tag/v0.4.0
 [0.1.0]: https://github.com/kevienkay/bcr/releases/tag/v0.1.0
 [0.2.2]: https://github.com/kevienkay/bcr/releases/tag/v0.2.2
 [0.2.1]: https://github.com/kevienkay/bcr/releases/tag/v0.2.1
