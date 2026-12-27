@@ -10,6 +10,9 @@ pub(super) struct Importance {
     pub comments: bool,
     pub pattern: String,
     pub hide: bool,
+    #[serde(skip)]
+    pub format_patterns: [Vec<String>; 2],
+    pub ignored_elements: std::collections::BTreeSet<String>,
 }
 
 pub(super) struct Line<'a> {
@@ -79,7 +82,7 @@ pub(super) fn project<'a>(
     lines: &[&'a str],
     path: &str,
     comments: bool,
-    pattern: Option<&Regex>,
+    patterns: &[Regex],
 ) -> Vec<Line<'a>> {
     let mut parser = comments
         .then(|| crate::highlight::syntax_for(path))
@@ -130,7 +133,7 @@ pub(super) fn project<'a>(
                     ignored.push(trimmed..start);
                 }
             }
-            if let Some(pattern) = pattern {
+            for pattern in patterns {
                 ignored.extend(
                     pattern
                         .find_iter(text)

@@ -16,6 +16,9 @@ pub struct Colors {
 impl LineDecorationProvider for Colors {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
         let dark = cx.theme().is_dark();
+        let blue_orange = cx
+            .try_global::<super::settings::Settings>()
+            .is_some_and(|s| s.blue_orange);
         rows.filter_map(|row| {
             let tag = self.model.tags[self.side].get(row)?;
             let color = match (tag, dark) {
@@ -29,6 +32,10 @@ impl LineDecorationProvider for Colors {
                     }
                 }
                 (Tag::Equal, _) => return None,
+                (Tag::Delete, false) if blue_orange => 0xffdfbc,
+                (Tag::Delete, true) if blue_orange => 0x58381d,
+                (Tag::Insert, false) if blue_orange => 0xcde9ff,
+                (Tag::Insert, true) if blue_orange => 0x193f5f,
                 (Tag::Delete, false) => 0xffe8e6,
                 (Tag::Insert, false) => 0xe1f3e7,
                 (Tag::Replace, false) => 0xfff2cf,

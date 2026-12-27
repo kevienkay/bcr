@@ -24,6 +24,7 @@ impl Page {
                 self.spec.detect_moves.unwrap_or(false),
                 self.spec.dir_text_rules,
                 self.spec.dir_attributes,
+                self.spec.folder.unicode_names,
             ];
             for (field, values) in self
                 .patterns
@@ -185,6 +186,7 @@ impl Page {
         self.spec.excludes = excludes;
         self.spec.compare_content = Some(self.pattern_flags[0]);
         self.spec.folder = folder;
+        self.spec.folder.unicode_names = self.pattern_flags[4];
         if self.spec.kind == Kind::Dir {
             self.spec.detect_moves = Some(self.pattern_flags[1]);
             self.spec.dir_text_rules = self.pattern_flags[2];
@@ -320,6 +322,18 @@ impl Page {
                             cx.notify();
                         }))
                 }))
+                .when(matches!(self.spec.kind, Kind::Dir | Kind::Sync), |d| {
+                    d.child(
+                        Checkbox::new("unicode-names")
+                            .small()
+                            .label(tr("配对等价 Unicode 文件名"))
+                            .checked(self.pattern_flags[4])
+                            .on_change(cx.listener(|p, &value, _, cx| {
+                                p.pattern_flags[4] = value;
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(div().flex_1())
                 .child(
                     Button::new("close-rules")
@@ -330,6 +344,32 @@ impl Page {
                         .on_click(cx.listener(|p, _, w, cx| p.toggle_rules(w, cx))),
                 ),
         );
+        #[cfg(windows)]
+        if matches!(self.spec.kind, Kind::Dir | Kind::Sync)
+            && self.spec.paths().iter().all(|p| Path::new(p).is_dir())
+        {
+            bar = bar
+                .child(
+                    Checkbox::new("copy-ntfs-permissions")
+                        .small()
+                        .label("复制文件时保留源 DACL，关闭目标文件权限继承")
+                        .checked(self.spec.copy_permissions)
+                        .on_change(cx.listener(|p, &value, _, cx| {
+                            p.spec.copy_permissions = value;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Checkbox::new("copy-ntfs-short-names")
+                        .small()
+                        .label("复制文件时保留已有的 NTFS 8.3 短名称")
+                        .checked(self.spec.copy_short_names)
+                        .on_change(cx.listener(|p, &value, _, cx| {
+                            p.spec.copy_short_names = value;
+                            cx.notify();
+                        })),
+                );
+        }
         if text {
             bar = bar.child(
                 div()
@@ -489,6 +529,47 @@ impl Page {
                 );
             }
         }
+        if text || self.spec.kind == Kind::Dir && self.pattern_flags[2] {
+            let mut names = std::collections::BTreeSet::new();
+            if text {
+                for side in 0..2 {
+                    if let Some(rule) = self.spec.file_format(self.spec.file_name(side)) {
+                        names.extend(rule.elements.keys().cloned());
+                    }
+                }
+            } else {
+                for format in self.spec.formats.values() {
+                    names.extend(format.elements.keys().cloned())
+                }
+            }
+            if !names.is_empty() {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(tr("忽略语法元素"))
+                        .children(names.into_iter().enumerate().map(|(i, name)| {
+                            Checkbox::new(("ignore-element", i))
+                                .small()
+                                .label(name.clone())
+                                .checked(self.spec.importance.ignored_elements.contains(&name))
+                                .on_change(cx.listener(move |p, &value, w, cx| {
+                                    if value {
+                                        p.spec.importance.ignored_elements.insert(name.clone());
+                                    } else {
+                                        p.spec.importance.ignored_elements.remove(&name);
+                                    }
+                                    if text {
+                                        p.recompare(false, w, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                );
+            }
+        }
         bar
     }
 }
@@ -566,7 +647,7 @@ mod tests {
                 assert_eq!(p.spec.includes, ["*.txt"]);
                 p.patterns[0].update(cx, |s, cx| s.set_value("*.{rs,toml}, *.[ch]", w, cx));
                 p.patterns[1].update(cx, |s, cx| s.set_value("target/**", w, cx));
-                p.pattern_flags = [false, true, false, false];
+                p.pattern_flags = [false, true, false, false, false];
                 p.apply_patterns(w, cx);
                 assert!(!p.rules_open);
                 assert_eq!(p.spec.includes, ["*.{rs,toml}", "*.[ch]"]);

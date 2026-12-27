@@ -12,6 +12,7 @@ similar = "2"
 walkdir = "2"
 blake3 = "1"
 globset = "0.4"
+unicode-normalization = "0.1"
 filetime = "0.2"
 anyhow = "1"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "x11", "component", "assets", "syntect"] }
@@ -53,6 +54,7 @@ tempfile = "3"
 wait-timeout = "0.2"
 base64 = "0.22"
 ring = "0.17"
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 url = "2.5"
@@ -64,7 +66,7 @@ muda = { version = "0.17", optional = true }
 # P58：Windows 原生菜单需从 winit 窗口提取 HWND
 raw-window-handle = { version = "0.6", optional = true }
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 # 正式分发：build.rs 用 winresource 把 duetdiff.ico 嵌入 exe 资源节（仅 Windows）
 [target.'cfg(windows)'.build-dependencies]

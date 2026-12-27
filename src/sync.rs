@@ -498,6 +498,8 @@ fn folder_plan(
         rel: dst,
         from_src,
     };
+    filter.folder.check_sync_names(left_map)?;
+    filter.folder.check_sync_names(right_map)?;
     for pair in filter.folder.align(left_map, right_map) {
         let paths = preview_paths.as_ref().map(|_| {
             SyncPaths::new(

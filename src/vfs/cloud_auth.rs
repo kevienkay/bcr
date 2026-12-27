@@ -48,17 +48,108 @@ impl Provider {
 struct Session {
     access: String,
     until: Instant,
+    remembered: bool,
 }
 
-pub(crate) fn token(provider: Provider) -> Option<String> {
-    let mut sessions = SESSIONS.lock().ok()?;
-    if sessions.get(&provider)?.until <= Instant::now() {
-        sessions.remove(&provider);
-        return None;
+#[derive(Deserialize)]
+struct Reply {
+    access_token: String,
+    expires_in: u64,
+    refresh_token: Option<String>,
+}
+
+impl Provider {
+    fn client_id(self) -> Result<String> {
+        let key = self.configuration().0;
+        std::env::var(key)
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| anyhow!("请先配置 {key}，并为 OAuth 应用登记回调 {CALLBACK}"))
     }
-    sessions
-        .get(&provider)
-        .map(|session| session.access.clone())
+
+    fn entry(self, id: &str) -> Result<keyring::Entry> {
+        Ok(keyring::Entry::new(
+            "com.duetdiff.cloud",
+            &format!("{}-{id}", self.configuration().0),
+        )?)
+    }
+
+    fn request(self, params: &[(&str, &str)]) -> Result<Reply> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let response = client.post(self.configuration().2).form(params).send()?;
+        ensure!(
+            response.status().is_success(),
+            "云盘授权交换失败 · HTTP {}",
+            response.status()
+        );
+        let reply: Reply = serde_json::from_reader(response.take(128 * 1024))?;
+        ensure!(
+            !reply.access_token.is_empty() && reply.expires_in > 0,
+            "云盘未返回有效授权"
+        );
+        Ok(reply)
+    }
+
+    fn refresh(self) -> Result<Session> {
+        let id = self.client_id()?;
+        let entry = self.entry(&id)?;
+        let secret = entry.get_password()?;
+        let reply = self.request(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &id),
+            ("refresh_token", &secret),
+        ])?;
+        if let Some(next) = reply
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != secret)
+        {
+            entry.set_password(next)?;
+        }
+        Session::new(reply, true)
+    }
+
+    pub fn saved_login(self, forget: bool) -> Result<()> {
+        let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("云盘授权状态不可用"))?;
+        if forget {
+            sessions.remove(&self);
+            match self.entry(&self.client_id()?)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            sessions.insert(self, self.refresh()?);
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    fn new(reply: Reply, remembered: bool) -> Result<Self> {
+        let until = Instant::now()
+            .checked_add(Duration::from_secs(reply.expires_in))
+            .ok_or_else(|| anyhow!("云盘授权有效期无效"))?;
+        Ok(Self {
+            access: reply.access_token,
+            until,
+            remembered,
+        })
+    }
+}
+
+pub(crate) fn token(provider: Provider) -> Result<Option<String>> {
+    let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("云盘授权状态不可用"))?;
+    let Some(session) = sessions.get_mut(&provider) else {
+        return Ok(None);
+    };
+    if session.until <= Instant::now() {
+        ensure!(session.remembered, "云盘授权已过期，请重新登录");
+        *session = provider.refresh()?;
+    }
+    Ok(Some(session.access.clone()))
 }
 
 pub(crate) struct Authorization {
@@ -68,6 +159,7 @@ pub(crate) struct Authorization {
     client_id: String,
     verifier: String,
     state: String,
+    remember: bool,
 }
 
 fn random_secret() -> Result<String> {
@@ -79,29 +171,15 @@ fn random_secret() -> Result<String> {
 }
 
 impl Authorization {
-    pub fn begin(provider: Provider) -> Result<Self> {
-        let (key, authorize, _, scope) = provider.configuration();
-        let client_id = std::env::var(key)
-            .ok()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| anyhow!("请先配置 {key}，并为 OAuth 应用登记回调 {CALLBACK}"))?;
+    pub fn begin(provider: Provider, remember: bool) -> Result<Self> {
+        let client_id = provider.client_id()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 53682))?;
         listener.set_nonblocking(true)?;
         let verifier = random_secret()?;
         let state = random_secret()?;
-        let challenge =
-            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
-        let mut url = Url::parse(authorize)?;
-        url.query_pairs_mut().extend_pairs([
-            ("client_id", client_id.as_str()),
-            ("redirect_uri", CALLBACK),
-            ("response_type", "code"),
-            ("scope", scope),
-            ("state", state.as_str()),
-            ("code_challenge_method", "S256"),
-            ("code_challenge", challenge.as_str()),
-        ]);
+        let url = Self::login_url(provider, remember, &client_id, &verifier, &state)?;
         Ok(Self {
+            remember,
             url,
             listener,
             provider,
@@ -109,6 +187,38 @@ impl Authorization {
             verifier,
             state,
         })
+    }
+
+    fn login_url(
+        provider: Provider,
+        remember: bool,
+        client_id: &str,
+        verifier: &str,
+        state: &str,
+    ) -> Result<Url> {
+        let (_, authorize, _, scope) = provider.configuration();
+        let mut url = Url::parse(authorize)?;
+        let scope = if remember && provider == Provider::OneDrive {
+            format!("{scope} offline_access")
+        } else {
+            scope.to_owned()
+        };
+        let challenge =
+            URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()));
+        url.query_pairs_mut().extend_pairs([
+            ("client_id", client_id),
+            ("redirect_uri", CALLBACK),
+            ("response_type", "code"),
+            ("scope", scope.as_str()),
+            ("state", state),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", challenge.as_str()),
+        ]);
+        if remember && provider == Provider::Dropbox {
+            url.query_pairs_mut()
+                .append_pair("token_access_type", "offline");
+        }
+        Ok(url)
     }
 
     pub fn finish(self, cancelled: &AtomicBool) -> Result<()> {
@@ -144,49 +254,23 @@ impl Authorization {
     }
 
     fn exchange(&self, code: &str) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Reply {
-            access_token: String,
-            expires_in: u64,
+        let reply = self.provider.request(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", self.client_id.as_str()),
+            ("code", code),
+            ("redirect_uri", CALLBACK),
+            ("code_verifier", self.verifier.as_str()),
+        ])?;
+        let mut sessions = SESSIONS.lock().map_err(|_| anyhow!("云盘授权状态不可用"))?;
+        if self.remember {
+            let secret = reply
+                .refresh_token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("未获得离线授权，请重新登录"))?;
+            self.provider.entry(&self.client_id)?.set_password(secret)?;
         }
-        let (_, _, endpoint, _) = self.provider.configuration();
-        let client = Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let response = client
-            .post(endpoint)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("client_id", self.client_id.as_str()),
-                ("code", code),
-                ("redirect_uri", CALLBACK),
-                ("code_verifier", self.verifier.as_str()),
-            ])
-            .send()?;
-        ensure!(
-            response.status().is_success(),
-            "云盘授权交换失败 · HTTP {}",
-            response.status()
-        );
-        let reply: Reply = serde_json::from_reader(response.take(128 * 1024))?;
-        ensure!(
-            !reply.access_token.is_empty() && reply.expires_in > 0,
-            "云盘未返回有效授权"
-        );
-        let until = Instant::now()
-            .checked_add(Duration::from_secs(reply.expires_in))
-            .ok_or_else(|| anyhow!("云盘授权有效期无效"))?;
-        SESSIONS
-            .lock()
-            .map_err(|_| anyhow!("云盘授权状态不可用"))?
-            .insert(
-                self.provider,
-                Session {
-                    access: reply.access_token,
-                    until,
-                },
-            );
+        sessions.insert(self.provider, Session::new(reply, self.remember)?);
         Ok(())
     }
 }
@@ -234,7 +318,36 @@ fn send_response(stream: &mut TcpStream, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_callback;
+    use super::{parse_callback, Authorization, Provider};
+
+    #[test]
+    fn offline_access_is_opt_in_and_provider_specific() {
+        for provider in [Provider::Dropbox, Provider::OneDrive] {
+            for remember in [true, false] {
+                let url = Authorization::login_url(
+                    provider,
+                    remember,
+                    "client",
+                    "private verifier",
+                    "state",
+                )
+                .unwrap();
+                let query = url
+                    .query_pairs()
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(
+                    query["scope"].contains("offline_access"),
+                    remember && provider == Provider::OneDrive
+                );
+                assert_eq!(
+                    query.get("token_access_type").map(|v| v.as_ref()),
+                    (remember && provider == Provider::Dropbox).then_some("offline")
+                );
+                assert_eq!(query["code_challenge_method"], "S256");
+                assert!(!query.values().any(|v| v.contains("private verifier")));
+            }
+        }
+    }
 
     #[test]
     fn local_callback_checks_state_path_and_duplicate_values() {

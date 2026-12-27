@@ -133,6 +133,10 @@ fn read_key(key: &RegKey, path: &str, depth: usize, text: &mut String) -> Result
         let mut children = key.enum_keys().collect::<io::Result<Vec<_>>>()?;
         children.sort_unstable_by_key(|name| name.to_lowercase());
         for name in children {
+            ensure!(
+                !name.contains(['/', '\r', '\n']),
+                "注册表子键名称无法表示为路径"
+            );
             let child =
                 key.open_subkey_with_options_flags(&name, REG_OPTION_OPEN_LINK, KEY_READ)?;
             let name = name.to_lowercase();

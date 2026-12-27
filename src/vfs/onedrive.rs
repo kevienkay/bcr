@@ -16,11 +16,22 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 凭证来源：BCR_ONEDRIVE_TOKEN 环境变量优先，其次 ~/.bcr-cloud.toml
-fn token() -> Option<String> {
+fn token() -> io::Result<String> {
     #[cfg(not(feature = "legacy-egui"))]
-    if let Some(token) = super::cloud_auth::token(super::cloud_auth::Provider::OneDrive) {
-        return Some(token);
+    if let Some(token) =
+        super::cloud_auth::token(super::cloud_auth::Provider::OneDrive).map_err(io::Error::other)?
+    {
+        return Ok(token);
     }
+    configured_token().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "缺少 OneDrive token（设置 BCR_ONEDRIVE_TOKEN 或 ~/.bcr-cloud.toml [onedrive] token）",
+        )
+    })
+}
+
+fn configured_token() -> Option<String> {
     if let Ok(t) = std::env::var("BCR_ONEDRIVE_TOKEN") {
         if !t.is_empty() {
             return Some(t);
@@ -83,12 +94,7 @@ pub struct OneDriveVfs {
 impl OneDriveVfs {
     /// 打开 OneDrive（token 从环境变量或 ~/.bcr-cloud.toml 读取）
     pub fn connect(rest: &str) -> io::Result<Self> {
-        let _t = token().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "缺少 OneDrive token（设置 BCR_ONEDRIVE_TOKEN 或 ~/.bcr-cloud.toml [onedrive] token）",
-            )
-        })?;
+        token()?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
@@ -126,10 +132,7 @@ impl OneDriveVfs {
             let resp = self
                 .client
                 .get(url)
-                .header(
-                    AUTHORIZATION,
-                    format!("Bearer {}", token().unwrap_or_default()),
-                )
+                .header(AUTHORIZATION, format!("Bearer {}", token()?))
                 .send()
                 .map_err(io::Error::other)?;
             if !resp.status().is_success() {
@@ -263,10 +266,7 @@ impl Vfs for OneDriveVfs {
         let resp = self
             .client
             .get(&url)
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", token().unwrap_or_default()),
-            )
+            .header(AUTHORIZATION, format!("Bearer {}", token()?))
             .send()
             .map_err(|e| io::Error::other(format!("Graph 读取 {rel} 失败: {e}")))?;
         if !resp.status().is_success() {
@@ -290,10 +290,7 @@ impl Vfs for OneDriveVfs {
         let resp = self
             .client
             .get(&url)
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", token().unwrap_or_default()),
-            )
+            .header(AUTHORIZATION, format!("Bearer {}", token()?))
             .send()
             .map_err(|e| io::Error::other(format!("Graph exists {rel}: {e}")))?;
         Ok(resp.status().is_success())
@@ -304,10 +301,7 @@ impl Vfs for OneDriveVfs {
         let resp = self
             .client
             .put(&url)
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", token().unwrap_or_default()),
-            )
+            .header(AUTHORIZATION, format!("Bearer {}", token()?))
             .body(data.to_vec())
             .send()
             .map_err(|e| io::Error::other(format!("Graph 写入 {rel} 失败: {e}")))?;
@@ -325,10 +319,7 @@ impl Vfs for OneDriveVfs {
         let resp = self
             .client
             .delete(&url)
-            .header(
-                AUTHORIZATION,
-                format!("Bearer {}", token().unwrap_or_default()),
-            )
+            .header(AUTHORIZATION, format!("Bearer {}", token()?))
             .send()
             .map_err(|e| io::Error::other(format!("Graph 删除 {rel} 失败: {e}")))?;
         if !resp.status().is_success() {

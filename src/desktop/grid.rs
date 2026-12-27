@@ -396,6 +396,7 @@ impl Data {
             }
             Kind::Csv => {
                 let mut table = TableFiles::load(s)?;
+                table.compare_sheets(s.csv_key.as_deref(), &s.table_rules);
                 (d.rows, d.summary) = table.rows(s.csv_key.as_deref(), &s.table_rules);
                 d.table_columns = table.visible_columns();
                 d.table = Some(table);
@@ -591,7 +592,7 @@ fn compare_directory_text(
                 .filter(|rule| !rule.converter.is_empty() && root.is_dir())
             {
                 let path = root.join(path);
-                let source = file_formats::convert(&path.to_string_lossy(), &rule.converter)?;
+                let source = file_formats::convert(&path.to_string_lossy(), rule)?;
                 return Ok(source.file);
             }
             let bytes = sides[side].read(path)?;
@@ -1070,6 +1071,11 @@ pub(super) fn copy_folder_files(s: &Spec, to: usize, files: &[FileEntry]) -> Res
     }
     for (src, dst) in &files {
         std::fs::create_dir_all(dst.parent().unwrap())?;
+        #[cfg(windows)]
+        if s.copy_permissions || s.copy_short_names {
+            super::permissions::copy(src, dst, s.copy_permissions, s.copy_short_names)?;
+            continue;
+        }
         std::fs::copy(src, dst)?;
     }
     Ok(files.len())

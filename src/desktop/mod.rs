@@ -10,6 +10,8 @@ mod inspect;
 mod locale;
 mod page;
 #[cfg(windows)]
+mod permissions;
+#[cfg(windows)]
 mod registry;
 mod settings;
 mod surface;
@@ -111,6 +113,12 @@ struct Spec {
     folder: crate::fsscan::FolderRules,
     dir_text_rules: bool,
     dir_attributes: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    copy_permissions: bool,
+    #[cfg(windows)]
+    #[serde(skip)]
+    copy_short_names: bool,
     report_details: crate::htmlreport::DetailLimits,
     #[serde(skip)]
     formats: std::collections::BTreeMap<String, file_formats::FileFormat>,
@@ -127,6 +135,8 @@ struct Spec {
     csv_key: Option<String>,
     table_rules: formats::TableRules,
     table_parts: [usize; 2],
+    manual_parts: bool,
+    missing_part: [bool; 2],
     needle: String,
     opening_line: Option<u32>,
     hex_mode: hex_mode::HexValueMode,

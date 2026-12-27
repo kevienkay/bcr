@@ -89,10 +89,91 @@ impl SyncChoice {
 }
 
 impl Spec {
+    pub(super) fn single_member_hex(&self) -> bool {
+        self.kind == Kind::Hex && self.member.iter().any(|m| !m.is_empty())
+    }
+
+    pub(super) fn can_write_member(&self, side: usize) -> bool {
+        let root = self.paths()[side];
+        let lower = root.to_ascii_lowercase();
+        vfs::snapshot::source_path(root).is_none()
+            && !["cab://", "iso://", "svn://"]
+                .iter()
+                .any(|scheme| root.starts_with(scheme))
+            && !(root.starts_with("tar://")
+                && (lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2")))
+    }
+
+    pub(super) fn is_container_path(&self, target: &Path) -> bool {
+        let Ok(target) = target.canonicalize() else {
+            return false;
+        };
+        self.paths().into_iter().any(|root| {
+            let Some((scheme, file)) = root.split_once("://") else {
+                return false;
+            };
+            matches!(scheme, "zip" | "tar" | "7z" | "cab" | "iso")
+                && Path::new(file).canonicalize().is_ok_and(|p| p == target)
+        })
+    }
+
+    fn validate_member(&self, side: usize) -> Result<()> {
+        let member = &self.member[side];
+        ensure!(
+            !member.contains(['\\', '\0'])
+                && member
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..") && !part.contains(':')),
+            "无效的文件相对路径"
+        );
+        let root = self.paths()[side];
+        if !vfs::is_remote(root) {
+            let root = Path::new(root).canonicalize()?;
+            let target = root.join(member);
+            ensure!(
+                target.canonicalize()?.starts_with(&root) && !target.is_symlink(),
+                "文件路径超出目录或为链接"
+            );
+        }
+        Ok(())
+    }
+
+    pub(in crate::gui) fn write_member(
+        &self,
+        side: usize,
+        expected: blake3::Hash,
+        bytes: &[u8],
+    ) -> Result<blake3::Hash> {
+        // Serialize archive rewrites, including saves from different tabs of one archive.
+        static SAVES: Mutex<()> = Mutex::new(());
+        let root = self.paths()[side];
+        ensure!(self.can_write_member(side), "此后端只支持另存为");
+        let _lock = SAVES.lock().map_err(|_| anyhow::anyhow!("保存失败"))?;
+        self.validate_member(side)?;
+        let fs = vfs::open(root)?;
+        let member = &self.member[side];
+        let current = fs.hash(member)?;
+        let digest = blake3::hash(bytes);
+        if current == digest {
+            return Ok(digest);
+        }
+        ensure!(current == expected, "源文件已在外部修改，请另存为");
+        fs.write(member, bytes)?;
+        drop(fs);
+        ensure!(
+            vfs::open(root)?.hash(member)? == digest,
+            "写入后校验失败，请检查目标文件"
+        );
+        Ok(digest)
+    }
+
     pub(in crate::gui) fn read_bytes(&self, side: usize) -> Result<Vec<u8>> {
         let path = self.paths()[side];
         let member = &self.member[side];
         if !member.is_empty() {
+            if !vfs::is_remote(path) {
+                self.validate_member(side)?;
+            }
             return Ok(vfs::open(path)?.read(member)?);
         }
         if path.is_empty() {
@@ -158,6 +239,27 @@ impl Spec {
                 SyncAction::Generated(
                     sync::SyncOp::Skip { .. } | sync::SyncOp::Conflict { .. },
                 ) => continue,
+                #[cfg(windows)]
+                SyncAction::Generated(sync::SyncOp::Copy {
+                    rel,
+                    src_rel,
+                    from_src,
+                }) if (self.copy_permissions || self.copy_short_names)
+                    && self.paths().iter().all(|p| Path::new(p).is_dir()) =>
+                {
+                    let to = usize::from(from_src);
+                    let roots = self.paths().map(Path::new);
+                    let src = roots[1 - to].join(src_rel.as_deref().unwrap_or(&rel));
+                    let dst = roots[to].join(&rel);
+                    super::super::permissions::copy(
+                        &src,
+                        &dst,
+                        self.copy_permissions,
+                        self.copy_short_names,
+                    )
+                    .err()
+                    .map(|e| format!("{rel} · {e}"))
+                }
                 SyncAction::Generated(op) => sync::execute_op(&op, &*left, &*right)
                     .map(|error| format!("{} · {error}", op.describe())),
                 SyncAction::DeleteLeft(path) => left
@@ -735,6 +837,8 @@ pub(super) enum EditGrid {
     SortRows,
     CopyRow(usize),
     HexReplace,
+    HexFind(bool),
+    HexSubstitute(bool),
     HexOffset,
     HexOrder(crate::hexview::HexValueMode),
     HexAddress,
@@ -747,6 +851,7 @@ pub(super) enum EditGrid {
     CsvTolerance,
     CsvDateTolerance,
     CsvPart(usize, usize),
+    CsvSheet([Option<usize>; 2]),
     Clipboard,
 }
 impl Page {
@@ -758,10 +863,166 @@ impl Page {
         cx.notify();
     }
 
+    fn search_hex(
+        &mut self,
+        back: bool,
+        replace_all: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        use super::edit_commands::{ByteChange, Change};
+        let value = self.option.read(cx).value();
+        let (pattern, replacement) = match (value.split_once('='), replace_all) {
+            (Some((query, new)), Some(_)) => (query, Some(formats::parse_hex_selection(new)?)),
+            (None, Some(_)) => bail!("请输入原字节=新字节"),
+            (Some((query, _)), None) => (query, None),
+            (None, None) => (value.as_ref(), None),
+        };
+        let query = formats::parse_hex_selection(pattern)?;
+        ensure!(!query.is_empty(), "请输入要查找的十六进制字节");
+        let Some(hex) = self.grid.data.hex.as_mut() else {
+            return Ok(());
+        };
+        let side = self.side;
+        let selected = self
+            .grid
+            .cursor
+            .and_then(|i| self.grid.visible.get(i))
+            .map(|&row| hex.range(side, row));
+        let hit = hex.found.as_ref().filter(|hit| {
+            hit.side == side
+                && hit.query == query
+                && selected.as_ref().is_some_and(|r| r.contains(&hit.offset))
+        });
+        let previous = hit.map(|hit| hit.offset);
+        let bytes = &hex.bytes[side];
+        let start = previous
+            .unwrap_or_else(|| {
+                selected
+                    .as_ref()
+                    .map_or(if back { bytes.len() } else { 0 }, |r| r.start)
+            })
+            .min(bytes.len());
+        let matches = || {
+            bytes
+                .windows(query.len())
+                .enumerate()
+                .filter_map(|(i, b)| (b == query).then_some(i))
+        };
+        let offset = if replace_all == Some(true) {
+            matches().next()
+        } else if back {
+            matches()
+                .rev()
+                .find(|&i| i < start)
+                .or_else(|| matches().next_back())
+        } else if let Some(resume) = hit.and_then(|hit| hit.resume) {
+            // Do not match the prefix of bytes we have just inserted.
+            matches()
+                .find(|&i| i >= resume)
+                .or_else(|| matches().find(|&i| i < start))
+        } else {
+            matches()
+                .find(|&i| i > start || i == start && (previous.is_none() || replacement.is_some()))
+                .or_else(|| matches().next())
+        };
+        let Some(offset) = offset else {
+            bail!("未找到匹配字节")
+        };
+        let mut count = 0;
+        let resume = replacement.as_ref().map(|new| offset + new.len());
+        if let Some(new) = replacement {
+            ensure!(new != query, "替换前后字节相同");
+            let change = if replace_all == Some(true) {
+                let limit = crate::encoding::env_max_bytes();
+                let mut result = Vec::new();
+                let mut cursor = 0;
+                for i in matches() {
+                    if i < cursor {
+                        continue;
+                    }
+                    let extra = i - cursor + new.len();
+                    let length = result.len().saturating_add(extra);
+                    ensure!(
+                        limit == 0 || length as u64 <= limit,
+                        "替换结果超过文件大小限制"
+                    );
+                    result.try_reserve(extra)?;
+                    result.extend_from_slice(&bytes[cursor..i]);
+                    result.extend_from_slice(&new);
+                    cursor = i + query.len();
+                    count += 1;
+                }
+                ensure!(
+                    limit == 0 || (result.len() + bytes.len() - cursor) as u64 <= limit,
+                    "替换结果超过文件大小限制"
+                );
+                result.try_reserve(bytes.len() - cursor)?;
+                result.extend_from_slice(&bytes[cursor..]);
+                let new_len = result.len();
+                let old = std::mem::replace(&mut hex.bytes[side], result);
+                ByteChange {
+                    offset: 0,
+                    old,
+                    new_len,
+                }
+            } else {
+                count = 1;
+                let new_len = new.len();
+                let old = hex.bytes[side]
+                    .splice(offset..offset + query.len(), new)
+                    .collect();
+                ByteChange {
+                    offset,
+                    old,
+                    new_len,
+                }
+            };
+            self.edit_history.record(Change::Bytes(side, vec![change]));
+            self.modified[side] = hex.is_modified(side);
+            (self.grid.data.rows, self.grid.data.summary) = hex.rows(&self.spec);
+        }
+        let address = offset.min(hex.bytes[side].len().saturating_sub(1));
+        let target =
+            (0..self.grid.data.rows.len()).find(|&i| hex.range(side, i).contains(&address));
+        hex.found = Some(formats::HexMatch {
+            side,
+            offset,
+            query,
+            resume,
+        });
+        self.find = false;
+        self.filter = 0;
+        self.apply_filter(cx);
+        if let Some(i) = self
+            .grid
+            .visible
+            .iter()
+            .position(|&row| Some(row) == target)
+        {
+            self.grid.select(i, false, false);
+            self.grid.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        }
+        let action = if count == 0 {
+            "找到匹配".into()
+        } else {
+            format!("已替换 {count} 处")
+        };
+        self.status = format!(
+            "{action} · {} · 偏移 0x{offset:X}",
+            if side == 0 { "左侧" } else { "右侧" }
+        );
+        Ok(())
+    }
+
     pub(super) fn apply_grid_edit(&mut self, op: EditGrid, cx: &mut Context<Self>) -> Result<()> {
         use super::edit_commands::{ByteChange, Change};
         use EditGrid::*;
         ensure!(!self.busy && !self.loading, "请等待当前操作完成");
+        match op {
+            HexFind(back) => return self.search_hex(back, None, cx),
+            HexSubstitute(all) => return self.search_hex(false, Some(all), cx),
+            _ => {}
+        }
         let mut record = None;
         let value = self.option.read(cx).value();
         let row = self
@@ -802,10 +1063,6 @@ impl Page {
                     return Ok(());
                 }
                 HexReplace | CopyRow(_) => {
-                    ensure!(
-                        self.spec.member.iter().all(String::is_empty),
-                        "归档或远程条目使用只读视图"
-                    );
                     let row = row.unwrap_or(0);
                     let (target, bytes) = match op {
                         CopyRow(to) => (to, hex.line(1 - to, row).to_vec()),
@@ -898,7 +1155,22 @@ impl Page {
                     self.spec.csv_key = (!k.is_empty()).then(|| k.to_owned());
                 }
                 CsvColumns => table.hide_equal_columns = !table.hide_equal_columns,
+                CsvSheet(indices) => {
+                    self.spec.manual_parts = true;
+                    for (side, index) in indices.into_iter().enumerate() {
+                        if let Some(i) = index {
+                            table.select_part(side, i)?;
+                            self.spec.table_parts[side] = i;
+                        } else {
+                            table.tables[side] = crate::csvcmp::Table::new("", ',', false);
+                        }
+                        self.spec.missing_part[side] = index.is_none();
+                    }
+                    self.anchor_start = None;
+                }
                 CsvPart(side, index) => {
+                    self.spec.manual_parts = true;
+                    self.spec.missing_part[side] = false;
                     table.select_part(side, index)?;
                     self.spec.table_parts[side] = index;
                     self.anchor_start = None;
@@ -1182,6 +1454,12 @@ impl Page {
             if matches!(op, CsvKey) {
                 table.anchors.clear();
             }
+            if matches!(
+                op,
+                CsvKey | CsvByName | CsvMap | CsvIgnore | CsvTolerance | CsvDateTolerance
+            ) {
+                table.compare_sheets(self.spec.csv_key.as_deref(), &self.spec.table_rules);
+            }
             (self.grid.data.rows, self.grid.data.summary) =
                 table.rows(self.spec.csv_key.as_deref(), &self.spec.table_rules);
             self.grid.data.table_columns = table.visible_columns();
@@ -1204,8 +1482,7 @@ impl Page {
     }
 
     pub(super) fn save_grid(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
-        if self.spec.member.iter().any(|m| !m.is_empty())
-            || self.loading
+        if self.loading
             || self
                 .grid
                 .data
@@ -1231,10 +1508,15 @@ impl Page {
             Some(path.into())
         };
         let Some(target) = target else { return };
-        let original = target == Path::new(path)
-            || (!path.is_empty()
-                && target.exists()
-                && target.canonicalize().ok() == Path::new(path).canonicalize().ok());
+        if self.spec.is_container_path(&target) {
+            error("不能用单个文件覆盖归档");
+            return;
+        }
+        let original = self.spec.member[side].is_empty()
+            && (target == Path::new(path)
+                || (!path.is_empty()
+                    && target.exists()
+                    && target.canonicalize().ok() == Path::new(path).canonicalize().ok()));
         let result = if let Some(hex) = self.grid.data.hex.as_mut() {
             formats::write_hex(hex, side, &target, original)
         } else if let Some(table) = self.grid.data.table.as_mut() {
@@ -1258,6 +1540,7 @@ impl Page {
                 } else {
                     self.spec.right = path
                 }
+                self.spec.member[side].clear();
                 self.modified[side] = false;
                 if let Some(table) = self.grid.data.table.as_mut() {
                     table.mark_saved(side);

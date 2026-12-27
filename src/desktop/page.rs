@@ -19,6 +19,8 @@ mod edit_commands;
 mod locations;
 #[path = "operations.rs"]
 mod operations;
+#[path = "registry_tree.rs"]
+mod registry_tree;
 #[path = "rules.rs"]
 mod rules;
 
@@ -44,7 +46,11 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
                         .file_format(path)
                         .filter(|rule| !rule.converter.is_empty())
                     {
-                        return super::file_formats::convert(path, &rule.converter);
+                        crate::encoding::check_size(path)?;
+                        let original = blake3::hash(&std::fs::read(path)?);
+                        let mut source = super::file_formats::convert(path, rule)?;
+                        source.digest = Some(original);
+                        return Ok(source);
                     }
                 }
                 #[cfg(windows)]
@@ -138,6 +144,18 @@ impl Spec {
         let syntax = std::array::from_fn::<_, 2, _>(|side| {
             rules[side].map_or_else(|| paths[side].to_owned(), |rule| rule.grammar(paths[side]))
         });
+        let mut importance = self.importance.clone();
+        importance.format_patterns = rules.map(|rule| {
+            let Some(rule) = rule else { return Vec::new() };
+            let mut patterns = vec![rule.ignored.clone()];
+            patterns.extend(
+                importance
+                    .ignored_elements
+                    .iter()
+                    .filter_map(|name| rule.elements.get(name).cloned()),
+            );
+            patterns
+        });
         engine::compare_aligned(
             text,
             &self.opts,
@@ -147,7 +165,7 @@ impl Spec {
                 manual
             },
             &self.replacements,
-            &self.importance,
+            &importance,
             syntax.each_ref().map(String::as_str),
         )
     }
@@ -162,6 +180,7 @@ pub(super) struct Page {
     pub focus: FocusHandle,
     pub editors: [Entity<EditorState>; 2],
     sources: [Source; 2],
+    registry_tree: registry_tree::Tree,
     pub model: Option<Rc<Model>>,
     spans: Vec<TextDecorationCollection>,
     decorations: Vec<LineDecorationCollection>,
@@ -176,7 +195,7 @@ pub(super) struct Page {
     stale: bool,
     wrap: bool,
     rules_open: bool,
-    pattern_flags: [bool; 4],
+    pattern_flags: [bool; 5],
     patterns: [Entity<InputState>; 2],
     folder_fields: [Entity<InputState>; 9],
     importance_pattern: Entity<InputState>,
@@ -229,17 +248,10 @@ impl Page {
     fn editable(&self) -> bool {
         matches!(self.spec.kind, Kind::Diff | Kind::Edit)
             && self.spec.inspection().is_none()
-            && self.spec.member.iter().all(String::is_empty)
-            && !self.spec.paths().into_iter().any(|p| {
-                self.spec
-                    .file_format(p)
-                    .is_some_and(|rule| !rule.converter.is_empty())
+            && (0..2).all(|side| match &self.sources[side].conversion {
+                Some(rule) => !rule.save_converter.is_empty(),
+                None => !super::document_import::supports(self.spec.file_name(side)),
             })
-            && !self
-                .spec
-                .paths()
-                .into_iter()
-                .any(super::document_import::supports)
     }
     pub fn new(spec: Spec, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut p = Self::shell(spec, w, cx);
@@ -394,6 +406,7 @@ impl Page {
             focus,
             editors,
             sources: [Source::blank(), Source::blank()],
+            registry_tree: Default::default(),
             model: None,
             spans: vec![],
             decorations: vec![],
@@ -411,7 +424,7 @@ impl Page {
             patterns,
             folder_fields,
             importance_pattern,
-            pattern_flags: [true, false, false, false],
+            pattern_flags: [true, false, false, false, false],
             status: String::new(),
             observed_scroll: [0.; 2],
             observed_wrap: [0; 2],
@@ -466,6 +479,7 @@ impl Page {
         self.loading = false;
         self.stale = false;
         self.model = None;
+        self.registry_tree = Default::default();
         self.grid = Grid::default();
         self.cell = None;
         self.selected_cell = None;
@@ -494,6 +508,7 @@ impl Page {
             && self.spec.kind != Kind::Edit
             && self.spec.kind != Kind::Patch
             && self.spec.paths().contains(&"")
+            && !self.spec.single_member_hex()
         {
             cx.notify();
             return;
@@ -521,6 +536,9 @@ impl Page {
                     }
                     Ok(Loaded::Grid(kind, data)) => {
                         this.spec.kind = kind;
+                        if let Some(table) = &data.table {
+                            this.spec.table_parts = table.initial_parts;
+                        }
                         this.grid.data = *data;
                         this.update_merge_preview(w, cx);
                         this.apply_filter(cx)
@@ -590,6 +608,9 @@ impl Page {
         cx.notify()
     }
     pub fn install(&mut self, model: Model, replace: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if replace && self.spec.inspection() == Some(super::inspect::Format::Registry) {
+            self.registry_tree = registry_tree::Tree::build(&model.text);
+        }
         let model = Rc::new(model);
         self.current = None;
         self.stale = false;
@@ -852,7 +873,9 @@ impl Page {
             return;
         }
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
-            if self.grid.cursor.is_some() && self.spec.member.iter().all(String::is_empty) {
+            if self.grid.cursor.is_some()
+                && (self.spec.kind == Kind::Hex || self.spec.member.iter().all(String::is_empty))
+            {
                 self.grid_edit(operations::EditGrid::CopyRow(to), cx);
             }
             return;
@@ -968,8 +991,72 @@ impl Page {
             });
         }));
     }
+    fn save_external(
+        &mut self,
+        side: usize,
+        rule: Option<file_formats::FileFormat>,
+        cx: &mut Context<Self>,
+    ) {
+        let (bytes, expected, text) = if let Some(hex) = &self.grid.data.hex {
+            (hex.bytes[side].clone(), hex.saved[side], None)
+        } else {
+            let text = self.editors[side].read(cx).value().to_string();
+            let source = &self.sources[side];
+            let bytes = match source.encode(&text) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    error(e);
+                    return;
+                }
+            };
+            (bytes, source.digest, Some(text))
+        };
+        let Some(expected) = expected else { return };
+        let spec = self.spec.clone();
+        self.busy = true;
+        self.status = "正在保存并校验…".into();
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            if let Some(rule) = rule {
+                file_formats::save_converted(Path::new(spec.paths()[side]), &rule, &bytes, expected)
+            } else {
+                spec.write_member(side, expected, &bytes)
+            }
+        });
+        cx.spawn(async move |page, cx| {
+            let result = job.await;
+            let _ = page.update(cx, |p, cx| {
+                p.busy = false;
+                match result {
+                    Ok(digest) => {
+                        if let Some(text) = text {
+                            p.sources[side].digest = Some(digest);
+                            p.modified[side] = p.editors[side].read(cx).value().as_ref() != text;
+                            p.sources[side].file.text = text;
+                        } else if let Some(hex) = p.grid.data.hex.as_mut() {
+                            hex.saved[side] = Some(digest);
+                            p.modified[side] = hex.is_modified(side);
+                        }
+                        p.status = format!("已保存 {}", p.spec.file_name(side));
+                    }
+                    Err(e) => p.status = format!("保存失败 · {e:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn save(&mut self, side: usize, ask: bool, cx: &mut Context<Self>) {
         if self.busy || self.loading {
+            return;
+        }
+        let member = !self.spec.member[side].is_empty();
+        let ask = ask || (member && !self.spec.can_write_member(side));
+        if !ask && member && self.spec.kind == Kind::Hex {
+            if self.modified[side] {
+                self.save_external(side, None, cx);
+            }
             return;
         }
         if matches!(self.spec.kind, Kind::Csv | Kind::Hex) {
@@ -980,6 +1067,14 @@ impl Page {
             return;
         }
         let path = self.spec.paths()[side];
+        // Only a source actually opened through a converter may invoke its reverse.
+        let rule = self.sources[side].conversion.as_deref().cloned();
+        if !ask && self.sources[side].writable && (member || rule.is_some()) {
+            if self.modified[side] {
+                self.save_external(side, rule, cx);
+            }
+            return;
+        }
         let Some(target) = (if ask || path.is_empty() || !self.sources[side].writable {
             rfd::FileDialog::new().save_file()
         } else {
@@ -987,15 +1082,25 @@ impl Page {
         }) else {
             return;
         };
-        let same = target == Path::new(path)
-            || (!path.is_empty()
-                && target.exists()
-                && target.canonicalize().ok() == Path::new(path).canonicalize().ok());
+        if self.spec.is_container_path(&target) {
+            error("不能用单个文件覆盖归档");
+            return;
+        }
+        let same = !member
+            && (target == Path::new(path)
+                || (!path.is_empty()
+                    && target.exists()
+                    && target.canonicalize().ok() == Path::new(path).canonicalize().ok()));
+        if same && self.sources[side].writable && rule.is_some() {
+            self.save_external(side, rule, cx);
+            return;
+        }
         let value = self.editors[side].read(cx).value().to_string();
         match self.sources[side].save(&target, value, same) {
             Ok(()) => {
                 if !same {
                     self.spec.folder_review = None;
+                    self.spec.member[side].clear();
                 }
                 let p = target.to_string_lossy().into_owned();
                 if side == 0 {
@@ -1252,7 +1357,9 @@ impl Page {
         if self.spec.paths()[side] != path {
             self.spec.folder_review = None;
             self.spec.folder.pairs.clear();
-            self.spec.table_parts[side] = 0;
+            self.spec.table_parts = [0, 0];
+            self.spec.manual_parts = false;
+            self.spec.missing_part = [false, false];
         }
         if side == 0 {
             self.spec.left = path
@@ -1496,6 +1603,182 @@ mod grid_tests {
     use super::{grid::Row, Kind, Page, Spec, Tag};
     use gpui_kit::{base::Root, test::TestWindowExt};
     use gpui_kit::{px, size, AppContext, Modifiers, TestAppContext};
+    #[gpui_kit::test]
+    fn zip_text_save_updates_digest_and_preserves_unsaved_conflicts(cx: &mut TestAppContext) {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"old\n").unwrap();
+        drop(zip.finish().unwrap());
+        let spec = Spec {
+            kind: Kind::Diff,
+            left: crate::vfs::archive_spec(path.to_str().unwrap()).unwrap(),
+            member: ["a.txt".into(), String::new()],
+            ..Default::default()
+        };
+        assert!(spec.is_container_path(&path));
+        let (window, page) = crate::gui::tests::open_spec(cx, spec.clone());
+        for content in ["one\n", "two\n", "local\n"] {
+            if content == "local\n" {
+                spec.write_member(0, blake3::hash(b"two\n"), b"external\n")
+                    .unwrap();
+            }
+            cx.update_window(window.into(), |_, w, cx| {
+                page.update(cx, |p, cx| {
+                    assert!(p.editable());
+                    p.editors[0].update(cx, |e, cx| e.set_value(content, w, cx));
+                    p.changed(0, w, cx);
+                    p.save(0, false, cx);
+                })
+            })
+            .unwrap();
+            crate::gui::tests::settle(cx, window);
+            let conflict = content == "local\n";
+            assert_eq!(page.read_with(cx, |p, _| p.dirty()), conflict);
+            assert_eq!(
+                spec.read_bytes(0).unwrap(),
+                if conflict { "external\n" } else { content }.as_bytes()
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn registry_sidebar_selects_explicit_keys(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [left, right] =
+            ["a.reg", "b.reg"].map(|name| dir.path().join(name).display().to_string());
+        for path in [&left, &right] {
+            std::fs::write(path, "REGEDIT4\n\n[HKEY_CURRENT_USER\\Child]\n@=\"test\"\n").unwrap();
+        }
+        let (window, page) = crate::gui::tests::open_spec(
+            cx,
+            Spec {
+                kind: Kind::Diff,
+                left,
+                right,
+                ..Default::default()
+            },
+        );
+        cx.update_window(window.into(), |_, w, cx| {
+            w.click(("registry-key", 1usize), cx);
+        })
+        .unwrap();
+        crate::gui::tests::settle(cx, window);
+        page.read_with(cx, |p, cx| {
+            assert_eq!(p.status, "Child");
+            assert_eq!(p.editors[0].read(cx).cursor_position().line, 2);
+            assert!(!p.editable());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hex_find_replace_across_rows_and_undo(cx: &mut TestAppContext) {
+        use super::operations::EditGrid::*;
+        let dir = tempfile::tempdir().unwrap();
+        let [left, right] =
+            ["left.bin", "right.bin"].map(|name| dir.path().join(name).display().to_string());
+        let mut bytes = vec![0; 15];
+        bytes.extend([0xaa, 0xbb, 0, 0xaa, 0xbb]);
+        std::fs::write(&left, &bytes).unwrap();
+        std::fs::write(&right, &bytes).unwrap();
+        let (window, page) = crate::gui::tests::open_spec(
+            cx,
+            Spec {
+                kind: Kind::Hex,
+                left,
+                right,
+                ..Default::default()
+            },
+        );
+        cx.update_window(window.into(), |_, w, cx| {
+            page.update(cx, |p, cx| {
+                p.side = 0;
+                p.option.update(cx, |s, cx| s.set_value("AA BB=CC", w, cx));
+                for (back, index) in [(false, 15), (false, 18), (true, 15)] {
+                    p.apply_grid_edit(HexFind(back), cx).unwrap();
+                    assert_eq!(
+                        p.grid
+                            .data
+                            .hex
+                            .as_ref()
+                            .unwrap()
+                            .found
+                            .as_ref()
+                            .unwrap()
+                            .offset,
+                        index
+                    );
+                }
+                p.apply_grid_edit(HexSubstitute(false), cx).unwrap();
+                assert_eq!(
+                    &p.grid.data.hex.as_ref().unwrap().bytes[0][15..],
+                    &[0xcc, 0, 0xaa, 0xbb]
+                );
+                p.restore_grid(false, cx);
+                p.apply_grid_edit(HexSubstitute(true), cx).unwrap();
+                assert_eq!(
+                    &p.grid.data.hex.as_ref().unwrap().bytes[0][15..],
+                    &[0xcc, 0, 0xcc]
+                );
+                p.restore_grid(false, cx);
+                assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[0], bytes);
+                assert!(!p.modified[0]);
+                p.restore_grid(true, cx);
+                assert_eq!(
+                    &p.grid.data.hex.as_ref().unwrap().bytes[0][15..],
+                    &[0xcc, 0, 0xcc]
+                );
+                assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[1], bytes);
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sheet_tabs_pair_reordered_and_missing_tables(cx: &mut TestAppContext) {
+        use super::operations::EditGrid::CsvSheet;
+        let dir = tempfile::tempdir().unwrap();
+        let [left, right] =
+            ["left.html", "right.html"].map(|name| dir.path().join(name).display().to_string());
+        let sheet = |key: &str, val: u8| {
+            format!("<table><caption>{key}</caption><tr><th>id</th></tr><tr><td>{val}</td></tr></table>")
+        };
+        std::fs::write(&left, sheet("A", 1) + &sheet("B", 2) + &sheet("C", 3)).unwrap();
+        std::fs::write(&right, sheet("B", 5) + &sheet("A", 1) + &sheet("D", 4)).unwrap();
+        let (window, page) = crate::gui::tests::open_spec(
+            cx,
+            Spec {
+                kind: Kind::Csv,
+                left,
+                right,
+                ..Default::default()
+            },
+        );
+        cx.update_window(window.into(), |_, _, cx| {
+            page.update(cx, |p, cx| {
+                let table = p.grid.data.table.as_ref().unwrap();
+                assert_eq!(p.spec.table_parts, [0, 1]);
+                assert_eq!(
+                    table.sheets.iter().map(|s| s.changed).collect::<Vec<_>>(),
+                    [false, true, true, true]
+                );
+                let indices = table.sheets[2].indices;
+                assert_eq!(indices, [Some(2), None]);
+                p.apply_grid_edit(CsvSheet(indices), cx).unwrap();
+                let table = p.grid.data.table.as_mut().unwrap();
+                assert!(table.tables[1].rows.is_empty());
+                assert!(table
+                    .rows(Some("bad-key"), &p.spec.table_rules)
+                    .1
+                    .contains("按行比较"));
+            })
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn row_width_and_right_click_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

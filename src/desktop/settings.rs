@@ -1,5 +1,6 @@
 use super::*;
 use crate::i18n::Lang;
+use gpui_kit::base::Selectable;
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
@@ -13,6 +14,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[serde(default)]
 pub struct Settings {
     theme: String,
+    pub(super) editor_size: Option<u8>,
+    pub(super) blue_orange: bool,
     lang: String,
     startup: Option<Kind>,
     startup_workspace: Option<String>,
@@ -559,7 +562,15 @@ impl Category {
                 "图片比较",
                 "十六进制比较",
             ],
-            Self::Appearance => &["主题", "语言", "浅色", "深色", "跟随系统"],
+            Self::Appearance => &[
+                "主题",
+                "语言",
+                "浅色",
+                "深色",
+                "跟随系统",
+                "字号",
+                "差异配色",
+            ],
             Self::Navigation => &["上下文", "上下文行数"],
             Self::Rules => &["文本比较", "文件夹比较", "新会话的比较规则"],
             Self::FileFormats => &["匹配文件名", "语法", "查看器", "对齐", "外部转换"],
@@ -592,7 +603,7 @@ struct Panel {
     search: Entity<InputState>,
     shortcut: Entity<InputState>,
     shortcut_command: (&'static str, &'static str),
-    format_fields: [Entity<InputState>; 5],
+    format_fields: [Entity<InputState>; 8],
     focus: FocusHandle,
     category: Category,
     lang: Lang,
@@ -621,6 +632,9 @@ impl Panel {
             "rs / py / html",
             "^section ",
             "/path/to/converter",
+            "/path/to/save-converter",
+            r"build=\d+",
+            r##"{"序号":"#[0-9]+","版本":"v[0-9.]+"}"##,
         ]
         .map(|hint| cx.new(|cx| InputState::new(w, cx).placeholder(hint)));
         search.update(cx, |s, cx| s.focus(w, cx));
@@ -724,6 +738,28 @@ impl Panel {
             .gap_2()
             .child(section("主题"))
             .child(div().flex().gap_2().children(themes))
+            .child(section("文本编辑器字号").mt_3())
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .children([12u8, 14, 16, 18, 20].map(|size| {
+                        Button::new(("font-size", usize::from(size)))
+                            .small()
+                            .label(format!("{size} px"))
+                            .selected(settings.editor_size.unwrap_or(14) == size)
+                            .on_click(move |_, w, cx| {
+                                Settings::change(w, cx, |s| s.editor_size = Some(size))
+                            })
+                    })),
+            )
+            .child(
+                Checkbox::new("blue-orange")
+                    .small()
+                    .label(tr("文本差异配色使用蓝色和橙色"))
+                    .checked(settings.blue_orange)
+                    .on_change(|&value, w, cx| Settings::change(w, cx, |s| s.blue_orange = value)),
+            )
             .child(section("语言").mt_3())
             .children(Lang::ALL.chunks(if narrow { 2 } else { 5 }).map(|row| {
                 div()
@@ -1018,12 +1054,17 @@ impl Panel {
                                 menu = menu.item(PopupMenuItem::new(mask.clone()).on_click(
                                     move |_, w, cx| {
                                         let _ = panel.update(cx, |p, cx| {
+                                            let elements = serde_json::to_string(&format.elements)
+                                                .unwrap_or_default();
                                             let values = [
                                                 &mask,
                                                 &format.viewer,
                                                 &format.syntax,
                                                 &format.anchor,
                                                 &format.converter,
+                                                &format.save_converter,
+                                                &format.ignored,
+                                                &elements,
                                             ];
                                             for (field, value) in p.format_fields.iter().zip(values)
                                             {
@@ -1047,6 +1088,9 @@ impl Panel {
                         "语法扩展名",
                         "优先对齐行（正则）",
                         "外部转换程序（文本输出）",
+                        "反向转换程序（保存时使用）",
+                        "不重要内容（行内正则）",
+                        "语法元素（JSON 名称与正则）",
                     ]
                     .into_iter()
                     .zip(&self.format_fields)
@@ -1084,7 +1128,7 @@ impl Panel {
     }
 
     fn save_format(&mut self, remove: bool, cx: &mut Context<Self>) {
-        let [mask, viewer, syntax, anchor, converter] = self
+        let [mask, viewer, syntax, anchor, converter, save_converter, ignored, elements] = self
             .format_fields
             .each_ref()
             .map(|field| field.read(cx).value().trim().to_owned());
@@ -1101,6 +1145,13 @@ impl Panel {
                     syntax,
                     anchor,
                     converter,
+                    save_converter,
+                    ignored,
+                    elements: if elements.is_empty() {
+                        Default::default()
+                    } else {
+                        serde_json::from_str(&elements)?
+                    },
                 };
                 format.validate(&mask)?;
                 settings.file_formats.insert(mask, format);

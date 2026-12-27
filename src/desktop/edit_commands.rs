@@ -73,7 +73,8 @@ impl Page {
             !self.grid.selected.is_empty()
         };
         let table = self.grid.data.table.as_ref();
-        let changes_grid = self.spec.member.iter().all(String::is_empty)
+        let changes_grid = (self.spec.kind == Kind::Hex
+            || self.spec.member.iter().all(String::is_empty))
             && !table.is_some_and(|table| table.read_only());
         let valid_cell = self.selected_cell.is_some_and(|(i, side, col)| {
             row == Some(i)

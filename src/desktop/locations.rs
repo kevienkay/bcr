@@ -19,6 +19,7 @@ struct RemoteBrowser {
     status: String,
     loading: bool,
     authorization: Option<Arc<AtomicBool>>,
+    remember: bool,
 }
 
 impl Drop for RemoteBrowser {
@@ -73,6 +74,20 @@ impl Page {
         if self.busy || self.loading || !address.starts_with(super::super::registry::SCHEME) {
             return;
         }
+        let root = address;
+        let Some(relative) = self
+            .registry_tree
+            .selected_key(side, &self.sources[side].file.text)
+        else {
+            self.status = "该侧没有选中的注册表键".into();
+            cx.notify();
+            return;
+        };
+        let address = if relative.is_empty() {
+            root.clone()
+        } else {
+            format!("{root}/{relative}")
+        };
         let name = cx.new(|cx| InputState::new(w, cx).placeholder(tr("值名称，留空为默认值")));
         let value_type = cx.new(|cx| {
             InputState::new(w, cx).placeholder("REG_SZ / REG_DWORD / REG_BINARY / DELETE")
@@ -80,6 +95,7 @@ impl Page {
         let value = cx.new(|cx| InputState::new(w, cx).placeholder(tr("值内容")));
         let page = cx.entity().downgrade();
         w.open_alert_dialog(cx, move |dialog, _, _| {
+            let root = root.clone();
             let (page, address, name, value_type, value) = (
                 page.clone(),
                 address.clone(),
@@ -106,7 +122,7 @@ impl Page {
                     let value = value.read(cx).value().to_string();
                     let address = address.clone();
                     page.update(cx, |p, cx| {
-                        if p.busy || p.spec.paths()[side] != address {
+                        if p.busy || p.loading || p.spec.paths()[side] != root {
                             return false;
                         }
                         p.run_disk_job(w, cx, "正在写入注册表…", true, move || {
@@ -146,6 +162,7 @@ impl Page {
             status: String::new(),
             loading: false,
             authorization: None,
+            remember: false,
         });
         let page = cx.entity().downgrade();
         w.open_alert_dialog(cx, move |dialog, _, _| {
@@ -248,7 +265,7 @@ impl RemoteBrowser {
         if self.authorization.is_some() {
             return;
         }
-        let authorization = match Authorization::begin(provider) {
+        let authorization = match Authorization::begin(provider, self.remember) {
             Ok(authorization) => authorization,
             Err(error) => {
                 self.status = error.to_string();
@@ -284,6 +301,47 @@ impl RemoteBrowser {
         })
         .detach();
         cx.notify();
+    }
+
+    fn saved_login(
+        &mut self,
+        provider: Provider,
+        forget: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading || self.authorization.is_some() {
+            return;
+        }
+        self.loading = true;
+        self.status = tr("正在访问系统凭据库…").into();
+        cx.notify();
+        let job = cx.background_spawn(async move { provider.saved_login(forget) });
+        cx.spawn_in(w, async move |browser, cx| {
+            let result = job.await;
+            let _ = browser.update_in(cx, |b, w, cx| {
+                b.loading = false;
+                match result {
+                    Ok(()) if forget => {
+                        b.dirs.clear();
+                        b.listed = None;
+                        b.status = tr("已清除本机登录").into();
+                    }
+                    Ok(()) => b.list(
+                        match provider {
+                            Provider::OneDrive => "onedrive://",
+                            Provider::Dropbox => "dropbox://",
+                        }
+                        .into(),
+                        w,
+                        cx,
+                    ),
+                    Err(e) => b.status = e.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_profile(&mut self, remove: bool, cx: &mut Context<Self>) {
@@ -378,6 +436,47 @@ impl Render for RemoteBrowser {
             .flex_col()
             .gap_2()
             .child(Input::new(&self.address))
+            .child(
+                gpui_kit::component::checkbox::Checkbox::new("remember-cloud")
+                    .small()
+                    .label(tr("登录时保存到系统凭据库"))
+                    .checked(self.remember)
+                    .on_change(cx.listener(|b, &value, _, cx| {
+                        b.remember = value;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().flex().gap_2().children(
+                    [
+                        ("onedrive-saved", "OneDrive", Provider::OneDrive),
+                        ("dropbox-saved", "Dropbox", Provider::Dropbox),
+                    ]
+                    .into_iter()
+                    .map(|(id, name, provider)| {
+                        let owner = cx.entity().downgrade();
+                        Button::new(id)
+                            .small()
+                            .ghost()
+                            .label(format!("{name} · 已存登录"))
+                            .disabled(self.loading || self.authorization.is_some())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (label, forget) in [("恢复登录", false), ("清除本机登录", true)]
+                                {
+                                    let owner = owner.clone();
+                                    menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                                        move |_, w, cx| {
+                                            let _ = owner.update(cx, |b, cx| {
+                                                b.saved_login(provider, forget, w, cx)
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            })
+                    }),
+                ),
+            )
             .child(
                 div()
                     .flex()

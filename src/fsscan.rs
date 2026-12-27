@@ -95,6 +95,7 @@ impl Filter {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct FolderRules {
+    pub unicode_names: bool,
     pub pairs: Vec<[String; 2]>,
     pub extensions: Vec<[String; 2]>,
     pub names: Vec<[String; 2]>,
@@ -156,6 +157,32 @@ impl FolderRules {
         Ok(())
     }
 
+    fn canonical_names(map: &Inventory) -> BTreeMap<String, Option<&str>> {
+        use unicode_normalization::UnicodeNormalization;
+        let mut names = BTreeMap::new();
+        for path in map.keys() {
+            names
+                .entry(path.nfc().collect())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(path.as_str()));
+        }
+        names
+    }
+
+    pub fn check_sync_names(&self, map: &Inventory) -> Result<(), String> {
+        if self.unicode_names {
+            if let Some((name, _)) = Self::canonical_names(map)
+                .into_iter()
+                .find(|(_, path)| path.is_none())
+            {
+                return Err(format!(
+                    "多个文件规范化后同名，请解除 Unicode 配对或先重命名：{name}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn align(&self, left: &Inventory, right: &Inventory) -> Vec<FilePair> {
         let now = SystemTime::now();
         let mut remaining =
@@ -173,6 +200,14 @@ impl FolderRules {
         }
         for path in left.keys() {
             match_paths(path, path);
+        }
+        if self.unicode_names {
+            let targets = Self::canonical_names(right);
+            for (name, source) in Self::canonical_names(left) {
+                if let (Some(source), Some(Some(target))) = (source, targets.get(&name)) {
+                    match_paths(source, target);
+                }
+            }
         }
         for [source, target] in &self.names {
             let Some((prefix, suffix)) = source.split_once('*') else {
@@ -453,6 +488,29 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn unicode_equivalence_preserves_real_names_and_rejects_ambiguous_sync() {
+        let entry = FileMeta {
+            size: 42,
+            mtime: UNIX_EPOCH,
+            mode: None,
+            symlink: None,
+            attributes: Default::default(),
+        };
+        let a = "dir/é.txt".to_owned();
+        let b = "dir/e\u{301}.txt".to_owned();
+        let left = Inventory::from([(a.clone(), entry.clone())]);
+        let mut right = Inventory::from([(b.clone(), entry.clone())]);
+        let mut rules = FolderRules::default();
+        assert_eq!(rules.align(&left, &right).len(), 2);
+        rules.unicode_names = true;
+        assert_eq!(rules.align(&left, &right), vec![(Some(a.clone()), Some(b))]);
+        assert!(rules.check_sync_names(&right).is_ok());
+        right.insert(a, entry);
+        assert!(rules.check_sync_names(&right).is_err());
+        assert_eq!(rules.align(&left, &right).len(), 2);
+    }
 
     fn filter(includes: &[&str], excludes: &[&str]) -> Filter {
         let inc: Vec<String> = includes.iter().map(|s| s.to_string()).collect();

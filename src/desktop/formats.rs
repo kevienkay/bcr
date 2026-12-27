@@ -14,7 +14,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub struct Sheet {
+    pub indices: [Option<usize>; 2],
+    pub label: String,
+    pub changed: bool,
+}
+
 pub struct TableFiles {
+    pub sheets: Vec<Sheet>,
+    pub initial_parts: [usize; 2],
     pub sources: [Source; 2],
     pub tables: [Table; 2],
     pub aligned: Vec<csvcmp::AlignedRow>,
@@ -51,9 +59,24 @@ impl TableFiles {
         let sources = [a_source, b_source];
         let parts = [a_parts, b_parts];
         let delimiters = s.paths().map(|v| if ext(v) == "tsv" { '\t' } else { ',' });
+        let mut initial_parts = [0, 1].map(|side| {
+            if s.table_parts[side] < parts[side].len() {
+                s.table_parts[side]
+            } else {
+                0
+            }
+        });
+        if !s.manual_parts && initial_parts == [0, 0] && !s.missing_part.contains(&true) {
+            if let Some((name, _)) = parts[0].first() {
+                initial_parts[1] = parts[1].iter().position(|(n, _)| n == name).unwrap_or(0);
+            }
+        }
         let tables = [0, 1].map(|side| {
+            if s.missing_part[side] && !parts[side].is_empty() {
+                return Table::new("", ',', false);
+            }
             if let Some((_, part)) = parts[side]
-                .get(s.table_parts[side])
+                .get(initial_parts[side])
                 .or_else(|| parts[side].first())
             {
                 part.clone()
@@ -65,6 +88,8 @@ impl TableFiles {
             blake3::hash(csvcmp::serialize_csv(&tables[side], delimiters[side]).as_bytes())
         });
         Ok(Self {
+            sheets: Vec::new(),
+            initial_parts,
             sources,
             tables,
             aligned: vec![],
@@ -90,7 +115,80 @@ impl TableFiles {
         self.anchors.clear();
         Ok(())
     }
-    pub fn rows(&mut self, key: Option<&str>, rules: &TableRules) -> (Vec<Row>, String) {
+    // Pair by name and occurrence, so reordered sheets and repeated HTML captions
+    // never displace unrelated sheets.
+    pub fn compare_sheets(&mut self, key: Option<&str>, rules: &TableRules) {
+        use std::collections::{BTreeMap, VecDeque};
+        if self.parts.iter().any(Vec::is_empty) {
+            return;
+        }
+        let mut right = BTreeMap::<&str, VecDeque<usize>>::new();
+        for (i, (name, _)) in self.parts[1].iter().enumerate() {
+            right.entry(name).or_default().push_back(i);
+        }
+        let mut pairs = Vec::new();
+        for (i, (name, _)) in self.parts[0].iter().enumerate() {
+            let other = right.get_mut(name.as_str()).and_then(VecDeque::pop_front);
+            pairs.push(([Some(i), other], name.clone()));
+        }
+        let mut extra = right.into_values().flatten().collect::<Vec<_>>();
+        extra.sort_unstable();
+        for i in extra {
+            pairs.push(([None, Some(i)], self.parts[1][i].0.clone()));
+        }
+        self.sheets.clear();
+        let anchors = std::mem::take(&mut self.anchors);
+        for (indices, name) in pairs {
+            let (changed, status) = match indices {
+                [Some(l), Some(r)] => {
+                    // Borrow the existing tables by swapping them into the active comparison.
+                    std::mem::swap(&mut self.tables[0], &mut self.parts[0][l].1);
+                    std::mem::swap(&mut self.tables[1], &mut self.parts[1][r].1);
+                    let invalid_key = key.is_some() && !self.valid_keys(key, rules);
+                    let stats = self.align(if invalid_key { None } else { key }, rules);
+                    let different = stats.modified + stats.left_only + stats.right_only > 0
+                        || !self.header_changes.is_empty();
+                    std::mem::swap(&mut self.tables[0], &mut self.parts[0][l].1);
+                    std::mem::swap(&mut self.tables[1], &mut self.parts[1][r].1);
+                    if invalid_key {
+                        (true, "主键无效")
+                    } else if different {
+                        (true, "有差异")
+                    } else {
+                        (false, "相同")
+                    }
+                }
+                [Some(_), None] => (true, "仅左"),
+                _ => (true, "仅右"),
+            };
+            self.sheets.push(Sheet {
+                indices,
+                label: format!("{name} · {status}"),
+                changed,
+            });
+        }
+        self.anchors = anchors;
+    }
+
+    fn valid_keys(&self, key: Option<&str>, rules: &TableRules) -> bool {
+        self.keys(key, rules).is_some_and(|keys| {
+            self.tables
+                .iter()
+                .zip(keys)
+                .enumerate()
+                .all(|(side, (table, key))| {
+                    let mut seen = std::collections::HashSet::new();
+                    self.column_index(side, &key).is_some()
+                        && table.rows.iter().all(|row| {
+                            table
+                                .key_of(row, &key)
+                                .is_some_and(|value| !value.is_empty() && seen.insert(value))
+                        })
+                })
+        })
+    }
+
+    fn align(&mut self, key: Option<&str>, rules: &TableRules) -> csvcmp::RowStats {
         let [a, b] = &self.tables;
         self.columns = self.column_pairs(rules);
         let keys = self.keys(key, rules);
@@ -164,6 +262,13 @@ impl TableFiles {
             }
         }
         self.aligned = aligned;
+        stats
+    }
+
+    pub fn rows(&mut self, key: Option<&str>, rules: &TableRules) -> (Vec<Row>, String) {
+        let fallback = self.read_only() && key.is_some() && !self.valid_keys(key, rules);
+        let stats = self.align(if fallback { None } else { key }, rules);
+        let [a, b] = &self.tables;
         let changed = self.visible_columns();
         let render = |side: usize, cells: &[String]| {
             self.columns
@@ -204,8 +309,16 @@ impl TableFiles {
         (
             rows,
             format!(
-                "修改 {}    仅左 {}    仅右 {}    相同 {}",
-                stats.modified, stats.left_only, stats.right_only, stats.same
+                "{}修改 {}    仅左 {}    仅右 {}    相同 {}",
+                if fallback {
+                    "当前工作表主键无效，按行比较 · "
+                } else {
+                    ""
+                },
+                stats.modified,
+                stats.left_only,
+                stats.right_only,
+                stats.same
             ),
         )
     }
@@ -380,10 +493,18 @@ fn date_millis(value: &str) -> Option<i64> {
         .map(|date| date.and_utc().timestamp_millis())
 }
 
+pub struct HexMatch {
+    pub side: usize,
+    pub offset: usize,
+    pub query: Vec<u8>,
+    pub resume: Option<usize>,
+}
+
 pub struct HexFiles {
     pub bytes: [Vec<u8>; 2],
     pub saved: [Option<blake3::Hash>; 2],
     alignment: Option<Vec<[Range<usize>; 2]>>,
+    pub found: Option<HexMatch>,
 }
 impl HexFiles {
     pub fn load(s: &Spec) -> Result<Self> {
@@ -395,9 +516,11 @@ impl HexFiles {
             bytes,
             saved,
             alignment: None,
+            found: None,
         })
     }
     pub fn rows(&mut self, s: &Spec) -> (Vec<Row>, String) {
+        self.found = None;
         let sizes = self.bytes.each_ref().map(Vec::len);
         let mut limited = false;
         self.alignment = s.hex_align.then(|| {

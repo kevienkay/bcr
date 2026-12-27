@@ -53,19 +53,26 @@ pub fn compare_aligned(
     let lines = text
         .each_ref()
         .map(|s| s.split_inclusive('\n').collect::<Vec<_>>());
-    let pattern = (!importance.pattern.is_empty())
-        .then(|| regex::Regex::new(&importance.pattern))
-        .transpose()?;
-    let projected = (importance.comments || pattern.is_some()).then(|| {
-        [0, 1].map(|side| {
-            importance::project(
-                &lines[side],
-                paths[side],
-                importance.comments,
-                pattern.as_ref(),
-            )
-        })
+    let [left, right] = importance.format_patterns.each_ref().map(|format| {
+        format
+            .iter()
+            .chain([&importance.pattern])
+            .filter(|pattern| !pattern.is_empty())
+            .map(|pattern| regex::Regex::new(pattern))
+            .collect::<Result<Vec<_>, _>>()
     });
+    let patterns_by_side = [left?, right?];
+    let projected =
+        (importance.comments || patterns_by_side.iter().any(|p| !p.is_empty())).then(|| {
+            [0, 1].map(|side| {
+                importance::project(
+                    &lines[side],
+                    paths[side],
+                    importance.comments,
+                    &patterns_by_side[side],
+                )
+            })
+        });
     let comparison_line = |side: usize, row: usize| {
         let text = lines[side][row];
         projected.as_ref().map_or_else(
@@ -293,6 +300,7 @@ pub struct Source {
     pub file: TextFile,
     pub digest: Option<blake3::Hash>,
     pub writable: bool,
+    pub conversion: Option<Box<super::file_formats::FileFormat>>,
 }
 impl Source {
     pub fn read(path: &str) -> Result<Self> {
@@ -310,6 +318,7 @@ impl Source {
             file,
             digest: Some(blake3::hash(data)),
             writable,
+            conversion: None,
         }
     }
     pub fn blank() -> Self {
@@ -317,6 +326,7 @@ impl Source {
             file: encoding::decode(&[]),
             digest: None,
             writable: true,
+            conversion: None,
         }
     }
     pub fn save(&mut self, path: &Path, text: String, original: bool) -> Result<()> {
@@ -327,15 +337,19 @@ impl Source {
                 "磁盘文件已改变，请另存为"
             );
         }
-        if let encoding::EncodingKind::Other(enc) = self.file.encoding {
-            ensure!(!enc.encode(&text).2, "当前编码无法表示修改后的字符");
-        }
-        let bytes = encoding::encode_back(&self.file, &text);
+        let bytes = self.encode(&text)?;
         std::fs::write(path, &bytes)?;
         self.file.text = text;
         self.digest = Some(blake3::hash(&bytes));
         self.writable = true;
+        self.conversion = None;
         Ok(())
+    }
+    pub fn encode(&self, text: &str) -> Result<Vec<u8>> {
+        if let encoding::EncodingKind::Other(enc) = self.file.encoding {
+            ensure!(!enc.encode(text).2, "当前编码无法表示修改后的字符");
+        }
+        Ok(encoding::encode_back(&self.file, text))
     }
 }
 

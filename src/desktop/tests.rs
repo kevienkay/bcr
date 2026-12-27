@@ -45,7 +45,7 @@ fn fixture(lines: usize) -> Model {
     engine::compare([left, right], &Default::default()).unwrap()
 }
 
-fn settle(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
+pub(super) fn settle(cx: &mut TestAppContext, handle: WindowHandle<Root>) {
     for _ in 0..6 {
         cx.update_window(handle.into(), |_, window, cx| {
             window.simulate_next_frame(cx);
@@ -613,6 +613,76 @@ fn archive_member_can_be_reopened_without_extracting() {
         .tabs;
     assert_eq!(tabs[0].read_bytes(0).unwrap(), "归档中的文本\n".as_bytes());
     assert!(tabs[0].read_bytes(1).unwrap().is_empty());
+    let original = blake3::hash(&tabs[0].read_bytes(0).unwrap());
+    let new = b"updated\n";
+    assert_eq!(
+        tabs[0].write_member(0, original, new).unwrap(),
+        blake3::hash(new)
+    );
+    assert!(tabs[0].write_member(0, original, b"stale").is_err());
+    assert_eq!(tabs[0].read_bytes(0).unwrap(), new);
+    let mut unsafe_spec = tabs[0].clone();
+    unsafe_spec.member[0] = "../other.txt".into();
+    assert!(unsafe_spec.write_member(0, original, b"bad").is_err());
+}
+
+#[test]
+#[ignore = "requires a loopback HTTP listener"]
+fn webdav_member_save_checks_contents_before_and_after_put() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let spec = Spec {
+        left: format!("webdav://{}/folder", listener.local_addr().unwrap()),
+        member: ["data.txt".into(), String::new()],
+        ..Default::default()
+    };
+    let server = std::thread::spawn(move || {
+        let mut data = b"old".to_vec();
+        for method in ["GET", "PUT", "GET", "GET"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            reader.read_line(&mut head).unwrap();
+            assert!(
+                head.starts_with(&format!("{method} /folder/data.txt ")),
+                "{head}"
+            );
+            let mut size = 0;
+            loop {
+                let mut header = String::new();
+                assert!(reader.read_line(&mut header).unwrap() > 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(s) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = s.trim().parse::<usize>().unwrap();
+                }
+            }
+            if method == "PUT" {
+                data.resize(size, 0);
+                reader.read_exact(&mut data).unwrap();
+                assert_eq!(data, b"edited");
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                data.len()
+            )
+            .unwrap();
+            stream.write_all(&data).unwrap();
+        }
+        data
+    });
+    let original = blake3::hash(b"old");
+    assert_eq!(
+        spec.write_member(0, original, b"edited").unwrap(),
+        blake3::hash(b"edited")
+    );
+    assert!(spec.write_member(0, original, b"stale").is_err());
+    assert_eq!(server.join().unwrap(), b"edited");
 }
 
 #[test]
@@ -1103,7 +1173,7 @@ fn moving_and_merging_windows_preserves_clean_sessions(cx: &mut TestAppContext) 
     );
 }
 
-fn open_spec(cx: &mut TestAppContext, spec: Spec) -> (WindowHandle<Root>, Entity<Page>) {
+pub(super) fn open_spec(cx: &mut TestAppContext, spec: Spec) -> (WindowHandle<Root>, Entity<Page>) {
     cx.update(gpui_kit::init);
     cx.update(super::edit_menu::shortcuts);
     let mut page = None;

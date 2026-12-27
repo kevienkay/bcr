@@ -96,6 +96,7 @@ impl Page {
         std::mem::swap(&mut self.spec.left, &mut self.spec.right);
         self.spec.member.swap(0, 1);
         self.spec.table_parts.swap(0, 1);
+        self.spec.missing_part.swap(0, 1);
         for rule in &mut self.spec.replacements {
             rule.swap(0, 1);
         }
@@ -130,7 +131,8 @@ impl Page {
         match self.spec.kind {
             Kind::Csv | Kind::Hex => {
                 self.grid.cursor.is_some()
-                    && self.spec.member.iter().all(String::is_empty)
+                    && (self.spec.kind == Kind::Hex
+                        || self.spec.member.iter().all(String::is_empty))
                     && !self
                         .grid
                         .data
@@ -671,7 +673,8 @@ impl Page {
                             .when(
                                 self.editable()
                                     || matches!(k, Kind::Csv | Kind::Hex)
-                                        && self.spec.member.iter().all(String::is_empty)
+                                        && (self.spec.kind == Kind::Hex
+                                            || self.spec.member.iter().all(String::is_empty))
                                         && !self
                                             .grid
                                             .data
@@ -937,7 +940,12 @@ impl Page {
                                         .h_full()
                                         .w_full()
                                         .bordered(false)
-                                        .text_size(px(14.))
+                                        .text_size(px(cx
+                                            .try_global::<settings::Settings>()
+                                            .and_then(|s| s.editor_size)
+                                            .unwrap_or(14)
+                                            .clamp(10, 32)
+                                            as f32))
                                         .readonly(!self.editable() || self.locked || self.busy)
                                         .aria_label(tr(if side == 0 {
                                             "左侧"
@@ -1388,7 +1396,9 @@ impl Render for Page {
         let body = if self.loading
             || (self.model.is_none()
                 && (self.text()
-                    || self.spec.kind != Kind::FindFiles && self.spec.paths().contains(&"")
+                    || self.spec.kind != Kind::FindFiles
+                        && self.spec.paths().contains(&"")
+                        && !self.spec.single_member_hex()
                     || self.grid.data.summary.is_empty()))
         {
             div()
@@ -1444,7 +1454,7 @@ impl Render for Page {
                     }),
             )
         } else if self.text() && self.filter == 0 {
-            self.editors_view(cx)
+            self.with_registry_tree(self.editors_view(cx), cx)
         } else {
             self.list_view(cx)
         };
@@ -1680,6 +1690,57 @@ impl Render for Page {
                         .as_ref()
                         .is_some_and(|table| table.read_only()),
                 |d| d.child(self.advanced_bar(cx)),
+            )
+            .when_some(
+                self.grid
+                    .data
+                    .table
+                    .as_ref()
+                    .filter(|table| !table.sheets.is_empty()),
+                |d, table| {
+                    d.child(
+                        div()
+                            .id("sheet-tabs")
+                            .flex()
+                            .flex_shrink_0()
+                            .overflow_x_scroll()
+                            .gap_1()
+                            .px_3()
+                            .py_1()
+                            .children(table.sheets.iter().enumerate().map(|(i, sheet)| {
+                                let indices = sheet.indices;
+                                let active = (0..2).all(|side| {
+                                    indices[side]
+                                        == (!self.spec.missing_part[side])
+                                            .then_some(self.spec.table_parts[side])
+                                });
+                                div()
+                                    .id(("sheet-tab", i))
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .when(active, |d| d.bg(t.accent))
+                                    .hover(|d| d.bg(t.accent))
+                                    .when(sheet.changed, |d| {
+                                        d.text_color(rgb(if t.is_dark() {
+                                            0xff9788
+                                        } else {
+                                            0xb33726
+                                        }))
+                                    })
+                                    .child(sheet.label.clone())
+                                    .on_click(cx.listener(move |p, _, _, cx| {
+                                        p.grid_edit(
+                                            super::operations::EditGrid::CsvSheet(indices),
+                                            cx,
+                                        )
+                                    }))
+                            })),
+                    )
+                },
             )
             .when(self.find, |d| {
                 d.child(

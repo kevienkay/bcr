@@ -20,11 +20,22 @@ const API: &str = "https://api.dropboxapi.com/2";
 const CONTENT: &str = "https://content.dropboxapi.com/2";
 
 /// 凭证来源：BCR_DROPBOX_TOKEN 环境变量优先，其次 ~/.bcr-cloud.toml
-fn token() -> Option<String> {
+fn token() -> io::Result<String> {
     #[cfg(not(feature = "legacy-egui"))]
-    if let Some(token) = super::cloud_auth::token(super::cloud_auth::Provider::Dropbox) {
-        return Some(token);
+    if let Some(token) =
+        super::cloud_auth::token(super::cloud_auth::Provider::Dropbox).map_err(io::Error::other)?
+    {
+        return Ok(token);
     }
+    configured_token().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "缺少 Dropbox token（设置 BCR_DROPBOX_TOKEN 或 ~/.bcr-cloud.toml [dropbox] token）",
+        )
+    })
+}
+
+fn configured_token() -> Option<String> {
     if let Ok(t) = std::env::var("BCR_DROPBOX_TOKEN") {
         if !t.is_empty() {
             return Some(t);
@@ -89,12 +100,7 @@ pub struct DropboxVfs {
 impl DropboxVfs {
     /// 打开 Dropbox（token 从环境变量或 ~/.bcr-cloud.toml 读取）
     pub fn connect(rest: &str) -> io::Result<Self> {
-        let _t = token().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "缺少 Dropbox token（设置 BCR_DROPBOX_TOKEN 或 ~/.bcr-cloud.toml [dropbox] token）",
-            )
-        })?;
+        token()?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
@@ -117,7 +123,7 @@ impl DropboxVfs {
     }
 
     fn list_dir(&self, dir: &str) -> io::Result<Vec<DboxEntry>> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         let mut endpoint = "list_folder";
         let mut body = serde_json::json!({ "path": dir.trim_end_matches('/'), "recursive": false, "include_deleted": false });
         let mut entries = Vec::new();
@@ -256,7 +262,7 @@ impl Vfs for DropboxVfs {
     }
 
     fn read(&self, rel: &str) -> io::Result<Vec<u8>> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         let arg = serde_json::json!({ "path": self.path(rel) }).to_string();
         let resp = self
             .client
@@ -282,7 +288,7 @@ impl Vfs for DropboxVfs {
     }
 
     fn exists(&self, rel: &str) -> io::Result<bool> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         let body = serde_json::json!({ "path": self.path(rel) }).to_string();
         let resp = self
             .client
@@ -296,7 +302,7 @@ impl Vfs for DropboxVfs {
     }
 
     fn write(&self, rel: &str, data: &[u8]) -> io::Result<()> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         // 确保父目录存在（逐级 create_folder_v2，已存在忽略）
         if let Some(parent) = rel.rsplit_once('/') {
             let mut cur = self.root.clone();
@@ -342,7 +348,7 @@ impl Vfs for DropboxVfs {
     }
 
     fn delete(&self, rel: &str) -> io::Result<()> {
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         let body = serde_json::json!({ "path": self.path(rel) }).to_string();
         let resp = self
             .client
@@ -370,7 +376,7 @@ impl Vfs for DropboxVfs {
         if from == to {
             return Ok(());
         }
-        let auth = format!("Bearer {}", token().unwrap_or_default());
+        let auth = format!("Bearer {}", token()?);
         let body = serde_json::json!({
             "from_path": self.path(from),
             "to_path": self.path(to),

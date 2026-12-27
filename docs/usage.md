@@ -126,6 +126,8 @@ token = "YOUR_DROPBOX_ACCESS_TOKEN"
 
 在默认桌面版的“远程…”可直接发起 OneDrive 或 Dropbox 登录。启动前设置 `BCR_ONEDRIVE_CLIENT_ID` 或 `BCR_DROPBOX_CLIENT_ID`，并在相应的公开客户端应用中登记回调 `http://127.0.0.1:53682/bcr-oauth`。OneDrive 使用委托权限 `Files.ReadWrite`，Dropbox 使用 `files.metadata.read`、`files.content.read` 和 `files.content.write`。应用注册及与账号授权有关的配置见 [Microsoft 文档](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) 和 [Dropbox 文档](https://docs.dropboxapi.com/dropbox-api/docs/oauth)。
 
+桌面版默认只在进程内保留浏览器授权。勾选“登录时保存到系统凭据库”会申请离线授权，将刷新令牌按服务商及客户端 ID 保存。重启后在“已存登录”中选择“恢复登录”。“清除本机登录”会删除本机保存的凭据，云盘端撤销授权需在服务商账户中完成。浏览器登录过期且不能续期时，操作会报错，以免静默切换到环境变量里的其他账号。
+
 ISO 需要外部 `7z` 或 `bsdtar`，SVN 需要 `svn`。tar.bz2、CAB、ISO、SVN 只读；归档的内存占用、mtime 和主机校验行为见 [使用限制](limitations.md)。
 
 ## 目录快照与报告

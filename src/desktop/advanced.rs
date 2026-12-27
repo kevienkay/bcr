@@ -28,7 +28,7 @@ impl Page {
                 Kind::Dir | Kind::Sync => "路径或筛选规则",
                 Kind::Csv => "值、列号或 列号=新值",
                 Kind::FindFiles => "查找内容",
-                Kind::Hex => "偏移或十六进制字节",
+                Kind::Hex => "偏移、字节或 AA BB=CC",
                 _ => "参数或 X,Y 偏移",
             };
             bar = bar
@@ -300,6 +300,8 @@ impl Page {
                         let Some(name) = parts.get(selected) else {
                             continue;
                         };
+                        let missing = self.spec.missing_part[side];
+                        let name = if missing { "—" } else { name.as_str() };
                         let button =
                             Button::new(("table-part", side))
                                 .ghost()
@@ -314,7 +316,7 @@ impl Page {
                                 let page = owner.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new(name.clone())
-                                        .checked(index == selected)
+                                        .checked(!missing && index == selected)
                                         .on_click(move |_, _, cx| {
                                             let _ = page.update(cx, |p, cx| {
                                                 p.grid_edit(EditGrid::CsvPart(side, index), cx)
@@ -343,6 +345,10 @@ impl Page {
                     ]
                 } else {
                     vec![
+                        ("查找下一组字节", EditGrid::HexFind(false)),
+                        ("查找上一组字节", EditGrid::HexFind(true)),
+                        ("替换一处（原字节=新字节）", EditGrid::HexSubstitute(false)),
+                        ("全部替换（原字节=新字节）", EditGrid::HexSubstitute(true)),
                         ("跳到偏移", EditGrid::HexOffset),
                         ("替换选中行字节", EditGrid::HexReplace),
                         ("切换十进制地址", EditGrid::HexAddress),
