@@ -517,7 +517,51 @@ impl Page {
                 })),
             )
     }
-    fn paths(&self, cx: &Context<Self>) -> Div {
+    fn path_label(&self, side: usize, cx: &Context<Self>) -> Div {
+        let k = self.spec.kind;
+        let path = self.spec.paths()[side];
+        let title = if k == Kind::Patch {
+            if side == 0 { "补丁前" } else { "补丁后" }.to_owned()
+        } else if path.is_empty() {
+            tr(if side == 0 {
+                "选择左侧…"
+            } else {
+                "选择右侧…"
+            })
+            .to_owned()
+        } else {
+            self.file_picker_title(side)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                icon(if k == Kind::Dir {
+                    "folder-open"
+                } else {
+                    "file-text"
+                })
+                .text_color(rgb(k.info().2)),
+            )
+            .child(
+                div()
+                    .id(("path", side))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title)
+                    .when(k != Kind::Patch, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.text_color(rgb(0x3985d9)))
+                            .on_click(cx.listener(move |p, _, w, cx| p.pick_side(side, w, cx)))
+                    }),
+            )
+    }
+
+    fn paths(&self, w: &Window, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let k = self.spec.kind;
         div()
@@ -532,42 +576,8 @@ impl Page {
                     2
                 })
                     .map(|side| {
+                        #[cfg(windows)]
                         let path = self.spec.paths()[side];
-                        let title = if k == Kind::Patch {
-                            if side == 0 {
-                                "补丁前"
-                            } else {
-                                "补丁后"
-                            }
-                        } else if path.is_empty() {
-                            if side == 0 {
-                                tr("选择左侧…")
-                            } else {
-                                tr("选择右侧…")
-                            }
-                        } else {
-                            path
-                        };
-                        let member = &self.spec.member[side];
-                        let member_title =
-                            (!member.is_empty()).then(|| format!("{title} / {member}"));
-                        let title = member_title.as_deref().unwrap_or(title);
-                        let available = (f32::from(self.last_viewport.width)
-                            / if k == Kind::Edit { 1. } else { 2. }
-                            - 100.)
-                            .max(100.);
-                        let max = (available / 8.) as usize;
-                        let title = if title.chars().count() > max {
-                            format!(
-                                "…{}",
-                                title
-                                    .chars()
-                                    .skip(title.chars().count() - max + 1)
-                                    .collect::<String>()
-                            )
-                        } else {
-                            title.to_string()
-                        };
                         let src = &self.sources[side].file;
                         let info = if self.text() && self.model.is_some() {
                             format!(
@@ -595,47 +605,41 @@ impl Page {
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .h(px(51.))
-                            .px_3()
-                            .gap_2()
+                            .h(px(if self.spec.has_file_pickers() {
+                                if self.show_info {
+                                    58.
+                                } else {
+                                    42.
+                                }
+                            } else {
+                                51.
+                            }))
+                            .px_2()
+                            .gap_1()
                             .border_r_1()
                             .border_color(t.border)
                             .child(
-                                icon(if k == Kind::Dir {
-                                    "folder-open"
-                                } else {
-                                    "file-text"
-                                })
-                                .text_color(rgb(k.info().2)),
-                            )
-                            .child(
                                 div()
-                                    .id(("path", side))
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .cursor_pointer()
-                                    .hover(|d| d.text_color(rgb(0x3985d9)))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(title),
-                                    )
+                                    .gap(px(2.))
+                                    .child(if self.spec.has_file_pickers() {
+                                        self.file_picker(side, w, cx)
+                                    } else {
+                                        self.path_label(side, cx)
+                                    })
                                     .when(self.show_info, |d| {
                                         d.child(
                                             div()
+                                                .pl_2()
+                                                .truncate()
                                                 .text_size(px(11.))
                                                 .text_color(t.muted_foreground)
                                                 .child(info),
                                         )
-                                    })
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        if k != Kind::Patch {
-                                            this.pick_side(side, w, cx)
-                                        }
-                                    })),
+                                    }),
                             )
                             .when(matches!(k, Kind::Dir | Kind::Sync), |d| {
                                 d.child(
@@ -1882,7 +1886,7 @@ impl Render for Page {
                         ),
                 )
             })
-            .child(self.paths(cx))
+            .child(self.paths(w, cx))
             .child(body)
             .when(
                 self.spec.kind == Kind::Merge

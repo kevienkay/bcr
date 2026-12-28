@@ -1570,6 +1570,7 @@ impl Page {
                     table.mark_saved(side);
                 }
                 self.status = format!("已保存 {}", target.display());
+                self.remember_files(cx);
                 self.refresh_parent(cx);
             }
             Err(e) => error(e),

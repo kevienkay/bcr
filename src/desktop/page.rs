@@ -18,6 +18,8 @@ pub(super) use child_rules::ChildRule;
 mod advanced;
 #[path = "edit_commands.rs"]
 mod edit_commands;
+#[path = "file_picker.rs"]
+mod file_picker;
 #[path = "hex_edit.rs"]
 mod hex_edit;
 #[path = "locations.rs"]
@@ -208,6 +210,7 @@ pub(super) struct Page {
     modified: [bool; 2],
     loading: bool,
     picking: bool,
+    path_inputs: [Entity<InputState>; 2],
     stale: bool,
     wrap: bool,
     rules_open: bool,
@@ -277,6 +280,7 @@ impl Page {
     pub fn shell(spec: Spec, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let path_inputs = [0, 1].map(|_| cx.new(|cx| InputState::new(window, cx)));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("查找")));
         let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("替换为"));
         let line = cx.new(|cx| InputState::new(window, cx).placeholder(tr("行号")));
@@ -378,6 +382,23 @@ impl Page {
             subs.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
             subs.push(cx.observe_in(input, window, |_, _, _, cx| cx.notify()));
         }
+        for (side, input) in path_inputs.iter().enumerate() {
+            let handle = input.read(cx).focus_handle(cx);
+            subs.push(cx.on_focus(&handle, window, move |page, w, cx| {
+                page.edit_file_path(side, w, cx);
+            }));
+            subs.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |page, input, event: &InputEvent, w, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let path = input.read(cx).value();
+                        page.submit_file_path(side, &path, w, cx);
+                    }
+                },
+            ));
+        }
         subs.push(cx.observe_in(&output, window, |_, _, _, cx| cx.notify()));
         subs.push(
             cx.subscribe_in(&output, window, |p, _, e: &InputEvent, _, cx| {
@@ -434,6 +455,7 @@ impl Page {
             modified: [false; 2],
             loading: false,
             picking: false,
+            path_inputs,
             stale: false,
             wrap: settings.wrap_text,
             rules_open: false,
@@ -484,9 +506,11 @@ impl Page {
         if self.busy {
             return;
         }
-        self.spec.formats = cx
-            .try_global::<settings::Settings>()
-            .map_or_else(Default::default, |settings| settings.file_formats.clone());
+        self.reset_view(w, cx);
+        self.load_comparison(None, w, cx);
+    }
+
+    fn reset_view(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.pending = None;
         self.pending_copy = None;
         self.rules_open = false;
@@ -513,31 +537,57 @@ impl Page {
             self.side = 0;
         }
         self.focus.focus(w, cx);
-        if self.spec.kind == Kind::FindFiles
-            && (self.spec.left.is_empty() || self.spec.needle.is_empty())
-        {
-            cx.notify();
-            return;
-        }
-        if !matches!(self.spec.kind, Kind::FindFiles)
-            && self.spec.kind != Kind::Diff
-            && self.spec.kind != Kind::Edit
-            && self.spec.kind != Kind::Patch
-            && self.spec.paths().contains(&"")
-            && !self.spec.single_member_hex()
-        {
+    }
+
+    // A replacement from a file picker becomes the active session only after
+    // decoding and comparison have succeeded. Keep the old edits on failure.
+    fn load_comparison(
+        &mut self,
+        mut replacement: Option<Spec>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = replacement.as_mut().unwrap_or(&mut self.spec);
+        spec.formats = cx
+            .try_global::<settings::Settings>()
+            .map_or_else(Default::default, |settings| settings.file_formats.clone());
+        let incomplete = match spec.kind {
+            Kind::FindFiles => spec.left.is_empty() || spec.needle.is_empty(),
+            Kind::Diff | Kind::Edit | Kind::Patch => false,
+            _ => spec.paths().contains(&"") && !spec.single_member_hex(),
+        };
+        if incomplete {
+            if let Some(spec) = replacement {
+                self.spec = spec;
+                self.reset_view(w, cx);
+            }
             cx.notify();
             return;
         }
         self.loading = true;
-        let spec = self.spec.clone();
+        let spec = spec.clone();
         let job = cx.background_spawn(async move { read(&spec) });
         self.pending = Some(cx.spawn_in(w, async move |page, cx| {
             let result = job.await;
             let _ = page.update_in(cx, |this, w, cx| {
                 this.loading = false;
-                match result {
-                    Ok(Loaded::Text(pair)) => {
+                let loaded = match result {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        this.status = format!("无法打开 · {e:#}");
+                        if this.stale {
+                            this.recompare(false, w, cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                if let Some(spec) = replacement {
+                    this.spec = spec;
+                    this.reset_view(w, cx);
+                }
+                match loaded {
+                    Loaded::Text(pair) => {
                         let (sources, model) = *pair;
                         this.sources = sources;
                         this.install(model, true, w, cx);
@@ -550,7 +600,7 @@ impl Page {
                             });
                         }
                     }
-                    Ok(Loaded::Grid(kind, data)) => {
+                    Loaded::Grid(kind, data) => {
                         this.spec.kind = kind;
                         if let Some(table) = &data.table {
                             this.spec.table_parts = table.initial_parts;
@@ -559,8 +609,8 @@ impl Page {
                         this.update_merge_preview(w, cx);
                         this.apply_filter(cx)
                     }
-                    Err(e) => this.status = format!("无法打开 · {e:#}"),
                 }
+                this.remember_files(cx);
                 cx.notify()
             });
         }));
@@ -1133,6 +1183,7 @@ impl Page {
                 }
                 self.modified[side] = false;
                 self.status = format!("已保存 {}", target.display());
+                self.remember_files(cx);
                 self.refresh_parent(cx);
             }
             Err(e) => error(e),
@@ -1319,17 +1370,57 @@ impl Page {
         if self.busy || self.picking {
             return;
         }
-        self.picking = true;
         let response = pick(
             matches!(
                 self.spec.kind,
                 Kind::Dir | Kind::Sync | Kind::FindFiles | Kind::FolderMerge
             ),
-            "选择路径",
+            if self.spec.has_file_pickers() {
+                file_picker::label(side)
+            } else {
+                "选择路径"
+            },
             cx,
         );
+        self.choose_path(side, response, w, cx);
+    }
+
+    fn choose_path(
+        &mut self,
+        side: usize,
+        response: Task<Option<String>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.picking {
+            return;
+        }
+        self.picking = true;
+        let file = self.spec.has_file_pickers();
+        cx.notify();
         cx.spawn_in(w, async move |owner, cx| {
             let selected = response.await;
+            if file {
+                if let Some(path) = selected.as_ref() {
+                    let candidate = std::path::PathBuf::from(path);
+                    let result = cx
+                        .background_spawn(async move { candidate.metadata() })
+                        .await;
+                    let problem = match result {
+                        Ok(meta) if meta.is_file() => None,
+                        Ok(_) => Some("请选择普通文件".to_owned()),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    if let Some(problem) = problem {
+                        let _ = owner.update(cx, |p, cx| {
+                            p.picking = false;
+                            p.status = format!("无法打开 {path} · {problem}");
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
             // Ask after selection, so cancel leaves both buffers and paths intact.
             let Ok(dirty) = owner.update(cx, |p, _| p.dirty()) else {
                 return;
@@ -1351,6 +1442,7 @@ impl Page {
             }
             let _ = owner.update_in(cx, |p, w, cx| {
                 p.picking = false;
+                cx.notify();
                 if p.busy || !accepted {
                     return;
                 }
@@ -1378,22 +1470,28 @@ impl Page {
                 .push([self.spec.left.clone(), self.spec.right.clone()]);
             self.directory_forward.clear();
         }
-        if self.spec.paths()[side] != path {
-            self.spec.folder_review = None;
-            self.spec.folder.pairs.clear();
-            self.spec.child_rules.clear();
-            self.spec.table_parts = [0, 0];
-            self.spec.manual_parts = false;
-            self.spec.missing_part = [false, false];
+        let mut spec = self.spec.clone();
+        if spec.paths()[side] != path {
+            spec.folder_review = None;
+            spec.folder.pairs.clear();
+            spec.child_rules.clear();
+            spec.table_parts = [0, 0];
+            spec.manual_parts = false;
+            spec.missing_part = [false, false];
         }
         if side == 0 {
-            self.spec.left = path
+            spec.left = path
         } else {
-            self.spec.right = path
+            spec.right = path
         }
-        self.spec.member[side].clear();
-        self.spec.initial_text = None;
-        self.reload(w, cx);
+        spec.member[side].clear();
+        spec.initial_text = None;
+        if spec.has_file_pickers() {
+            self.load_comparison(Some(spec), w, cx);
+        } else {
+            self.spec = spec;
+            self.reload(w, cx);
+        }
     }
     fn open_row(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(&index) = self.grid.visible.get(i) else {
@@ -1484,6 +1582,19 @@ impl Page {
         let k = &e.keystroke;
         let m = k.modifiers;
         let cmd = m.platform || m.control;
+        if self
+            .path_inputs
+            .iter()
+            .any(|field| field.read(cx).focus_handle(cx).is_focused(w))
+        {
+            if k.key == "escape" {
+                self.focus.focus(w, cx);
+                w.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let grid = !self.text() || self.filter != 0;
         if self.rules_open {
             match k.key.as_str() {

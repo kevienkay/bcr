@@ -323,6 +323,7 @@ pub enum Key {
     OpenLeftFile,
     /// P51-5：打开右侧文件（工具栏 hover/右键）
     OpenRightFile,
+    RecentFiles,
     /// P51-5：复制左侧路径（右键菜单）
     CopyLeftPath,
     /// P51-5：复制右侧路径（右键菜单）

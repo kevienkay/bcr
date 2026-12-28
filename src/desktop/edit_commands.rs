@@ -43,6 +43,7 @@ impl Page {
         ]
         .into_iter()
         .chain(self.folder_fields.iter())
+        .chain(self.path_inputs.iter())
         .map(|input| input.read(cx))
         .find(|s| s.focus_handle(cx).is_focused(w))
     }
