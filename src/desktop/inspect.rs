@@ -17,7 +17,7 @@ impl Format {
         }
         match ext(path).as_str() {
             "reg" => Some(Self::Registry),
-            "exe" | "dll" => Some(Self::Pe),
+            "exe" | "dll" | "mui" => Some(Self::Pe),
             _ => None,
         }
     }
@@ -50,14 +50,16 @@ fn executable(bytes: &[u8]) -> Result<String> {
     }
 }
 
-fn pe_text<'data>(file: &impl Object<'data>) -> Result<String> {
+fn pe_text<Pe: pe::ImageNtHeaders>(file: &pe::PeFile<'_, Pe>) -> Result<String> {
     let mut text = format!(
-        "PE{} {:?}\nEntry: {:#x}\nFlags: {:?}\n\n[Sections]\n",
+        "PE{} {:?}\nEntry: {:#x}\nFlags: {:?}\n",
         if file.is_64() { "32+" } else { "32" },
         file.architecture(),
         file.entry(),
         file.flags()
     );
+    super::pe_version::append(file, &mut text);
+    text.push_str("\n[Sections]\n");
     for section in file.sections() {
         let digest = blake3::hash(section.data()?);
         writeln!(

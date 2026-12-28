@@ -764,6 +764,36 @@ fn table_rules_match_reordered_keys_and_apply_numeric_tolerance() {
 }
 
 #[test]
+fn table_name_alignment_folds_only_unambiguous_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let [l, r] = ["a.csv", "b.csv"].map(|f| dir.path().join(f));
+    std::fs::write(&l, "Order ID,Price,ab,A B\n1,12,x,y\n").unwrap();
+    std::fs::write(&r, "PRICE,orderid,AB,A B\n12,1,x,y\n").unwrap();
+    let spec = Spec::pair(l.display().to_string(), r.display().to_string());
+    let mut table = super::formats::TableFiles::load(&spec).unwrap();
+    let rules = super::formats::TableRules {
+        by_name: true,
+        ..Default::default()
+    };
+    assert!(!table.equivalent(Some("Order ID"), &rules));
+    assert_eq!(
+        table.display_columns(),
+        [
+            [Some(0), Some(1)],
+            [Some(1), Some(0)],
+            [Some(2), None],
+            [Some(3), Some(3)],
+            [None, Some(2)]
+        ]
+    );
+    let explicit = super::formats::TableRules {
+        mapping: vec![["ab".into(), "AB".into()]],
+        ..rules
+    };
+    assert!(table.equivalent(Some("Order ID"), &explicit));
+}
+
+#[test]
 fn table_date_tolerance_handles_time_zones_and_keeps_numeric_values_distinct() {
     let dir = tempfile::tempdir().unwrap();
     let [left, right] = ["a.csv", "b.csv"].map(|file| dir.path().join(file));
@@ -790,6 +820,24 @@ fn table_date_tolerance_handles_time_zones_and_keeps_numeric_values_distinct() {
     assert_eq!(rows[1].tag, Tag::Equal);
     assert_eq!(rows[2].tag, Tag::Replace);
     assert_eq!(table.aligned[1].changed_cols, [1, 2]);
+}
+
+#[test]
+fn desktop_directory_excludes_its_own_backup_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [left, right] = ["left", "right"].map(|name| tmp.path().join(name));
+    let store = left.join("user[1]").join(".duetdiff-backups");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    std::fs::write(store.join("private"), "original").unwrap();
+    std::fs::write(left.join("public"), "new").unwrap();
+    let mut spec = Spec::pair(left.display().to_string(), right.display().to_string());
+    spec.protection.backup_dir = Some(store);
+    let data = super::grid::Data::load(&spec).unwrap().directory.unwrap();
+    assert_eq!(data.entries.len(), 1);
+    assert_eq!(data.entries[0].rel, "public");
+    let (plan, _) = spec.sync_preview().unwrap();
+    assert!(plan.iter().all(|op| op.rel() == "public"));
 }
 
 #[test]
@@ -878,7 +926,7 @@ fn hex_edit_guard_keeps_both_external_changes_and_neighboring_bytes() {
     assert_eq!(&hex.bytes[0][..16], &initial[..16]);
     assert_eq!(&hex.bytes[0][16..], &[0, 170, 255]);
     std::fs::write(&p, b"external").unwrap();
-    assert!(write_hex(&mut hex, 0, &p, true).is_err());
+    assert!(write_hex(&mut hex, 0, &p, true, &Default::default()).is_err());
     assert_eq!(std::fs::read(p).unwrap(), b"external");
 }
 

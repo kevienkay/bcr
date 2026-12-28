@@ -329,7 +329,13 @@ impl Source {
             conversion: None,
         }
     }
-    pub fn save(&mut self, path: &Path, text: String, original: bool) -> Result<()> {
+    pub fn save(
+        &mut self,
+        path: &Path,
+        text: String,
+        original: bool,
+        protection: &crate::vfs::Protection,
+    ) -> Result<()> {
         if original {
             ensure!(self.writable, "源文件不能无损回写，请另存为");
             ensure!(
@@ -338,6 +344,7 @@ impl Source {
             );
         }
         let bytes = self.encode(&text)?;
+        protection.backup(path)?;
         std::fs::write(path, &bytes)?;
         self.file.text = text;
         self.digest = Some(blake3::hash(&bytes));
@@ -394,10 +401,13 @@ mod tests {
         let p = d.path().join("f");
         std::fs::write(&p, b"\xef\xbb\xbfabc").unwrap();
         let mut src = Source::read(p.to_str().unwrap()).unwrap();
-        src.save(&p, "def".into(), true).unwrap();
+        src.save(&p, "def".into(), true, &Default::default())
+            .unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"\xef\xbb\xbfdef");
         std::fs::write(&p, "external").unwrap();
-        assert!(src.save(&p, "oops".into(), true).is_err());
+        assert!(src
+            .save(&p, "oops".into(), true, &Default::default())
+            .is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"external");
     }
 }

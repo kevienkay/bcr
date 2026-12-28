@@ -9,6 +9,8 @@
 //! 核心操作与 `fsscan` 对齐：scan 返回 (相对路径 -> 元数据) 的有序表，
 //! read/write/delete 以相对路径为键，复制跨后端进行（先读后写）。
 
+mod protection;
+pub(crate) use protection::Protection;
 pub mod archive;
 pub mod cab;
 #[cfg(not(feature = "legacy-egui"))]
@@ -98,10 +100,16 @@ pub trait Vfs {
 
 /// 本地目录后端
 pub struct LocalVfs {
+    protection: Protection,
     root: std::path::PathBuf,
 }
 
 impl LocalVfs {
+    #[cfg(not(feature = "legacy-egui"))]
+    pub(crate) fn protected(mut self, protection: &Protection) -> Self {
+        self.protection = protection.clone();
+        self
+    }
     pub fn new(root: &Path) -> io::Result<Self> {
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -110,6 +118,7 @@ impl LocalVfs {
             ));
         }
         Ok(LocalVfs {
+            protection: Protection::default(),
             root: root.to_path_buf(),
         })
     }
@@ -161,15 +170,18 @@ impl Vfs for LocalVfs {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        self.protection.backup(&p)?;
         std::fs::write(p, data)
     }
 
     fn delete(&self, rel: &str) -> io::Result<()> {
-        std::fs::remove_file(self.root.join(rel))
+        self.protection.delete(&self.root.join(rel))
     }
 
     fn remove_dir(&self, rel: &str) -> io::Result<()> {
-        std::fs::remove_dir(self.root.join(rel))
+        let dir = self.root.join(rel);
+        self.protection.check_store(&dir)?;
+        std::fs::remove_dir(dir)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -178,6 +190,8 @@ impl Vfs for LocalVfs {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        self.protection.check_store(&src)?;
+        self.protection.backup(&dst)?;
         std::fs::rename(&src, &dst)
     }
 

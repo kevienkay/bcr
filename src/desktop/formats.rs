@@ -170,6 +170,21 @@ impl TableFiles {
         self.anchors = anchors;
     }
 
+    pub(super) fn equivalent(&mut self, key: Option<&str>, rules: &TableRules) -> bool {
+        if self.read_only() {
+            if self.parts.iter().any(Vec::is_empty) {
+                return false;
+            }
+            self.compare_sheets(key, rules);
+            return !self.sheets.is_empty() && self.sheets.iter().all(|sheet| !sheet.changed);
+        }
+        if key.is_some() && !self.valid_keys(key, rules) {
+            return false;
+        }
+        let stats = self.align(key, rules);
+        stats.modified + stats.left_only + stats.right_only == 0 && self.header_changes.is_empty()
+    }
+
     fn valid_keys(&self, key: Option<&str>, rules: &TableRules) -> bool {
         self.keys(key, rules).is_some_and(|keys| {
             self.tables
@@ -383,6 +398,34 @@ impl TableFiles {
                 pair[1] = Some(r);
             }
         }
+        // Explicit mappings and exact names always win. Do not guess when
+        // whitespace/case folding would make a header ambiguous on either side.
+        if rules.by_name && !remaining.is_empty() {
+            let unique = self.tables.each_ref().map(|table| {
+                let mut names = std::collections::BTreeMap::new();
+                for (i, name) in table.headers.iter().enumerate() {
+                    let normalized = name
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>();
+                    if !normalized.is_empty() {
+                        names
+                            .entry(normalized)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(i));
+                    }
+                }
+                names
+            });
+            for (name, left) in &unique[0] {
+                if let (Some(l), Some(Some(r))) = (left, unique[1].get(name)) {
+                    if pairs[*l][1].is_none() && remaining.remove(r) {
+                        pairs[*l][1] = Some(*r);
+                    }
+                }
+            }
+        }
         pairs.extend(remaining.into_iter().map(|r| [None, Some(r)]));
         pairs
     }
@@ -505,6 +548,7 @@ pub struct HexFiles {
     pub saved: [Option<blake3::Hash>; 2],
     alignment: Option<Vec<[Range<usize>; 2]>>,
     pub found: Option<HexMatch>,
+    changed_rows: usize,
 }
 impl HexFiles {
     pub fn load(s: &Spec) -> Result<Self> {
@@ -517,6 +561,7 @@ impl HexFiles {
             saved,
             alignment: None,
             found: None,
+            changed_rows: 0,
         })
     }
     pub fn rows(&mut self, s: &Spec) -> (Vec<Row>, String) {
@@ -532,34 +577,49 @@ impl HexFiles {
             .alignment
             .as_ref()
             .map_or_else(|| sizes[0].max(sizes[1]).div_ceil(16), Vec::len);
-        let mut changed = 0;
-        let rows = (0..count)
-            .map(|row| {
-                let bytes = [0, 1].map(|side| self.line(side, row));
-                let different = bytes[0] != bytes[1];
-                changed += usize::from(different);
-                let cells = [0, 1].map(|side| {
-                    let bytes = bytes[side];
-                    if s.hex_align && bytes.is_empty() {
-                        return String::new();
-                    }
-                    format!(
-                        "{}   {:<50} {}",
-                        hexview::format_offset(self.range(side, row).start, !s.hex_decimal),
-                        hexview::hex_values_text(bytes, s.hex_mode),
-                        bytes
-                            .iter()
-                            .copied()
-                            .map(hexview::ascii_byte)
-                            .collect::<String>()
-                    )
-                });
-                Row::new(
-                    cells.into(),
-                    if different { Tag::Replace } else { Tag::Equal },
-                )
-            })
-            .collect();
+        let rows: Vec<_> = (0..count).map(|row| self.row(s, row)).collect();
+        self.changed_rows = rows.iter().filter(|r| r.tag != Tag::Equal).count();
+        (rows, self.summary(limited))
+    }
+
+    fn row(&self, s: &Spec, row: usize) -> Row {
+        let bytes = [0, 1].map(|side| self.line(side, row));
+        let different = bytes[0] != bytes[1];
+
+        let cells = [0, 1].map(|side| {
+            let bytes = bytes[side];
+            if s.hex_align && bytes.is_empty() {
+                return String::new();
+            }
+            format!(
+                "{}   {:<50} {}",
+                hexview::format_offset(self.range(side, row).start, !s.hex_decimal),
+                hexview::hex_values_text(bytes, s.hex_mode),
+                bytes
+                    .iter()
+                    .copied()
+                    .map(hexview::ascii_byte)
+                    .collect::<String>()
+            )
+        });
+        Row::new(
+            cells.into(),
+            if different { Tag::Replace } else { Tag::Equal },
+        )
+    }
+
+    // A fixed-width byte overwrite cannot move any row in offset alignment.
+    pub fn update_row(&mut self, s: &Spec, index: usize, row: &mut Row) -> String {
+        self.found = None;
+        self.changed_rows -= usize::from(row.tag != Tag::Equal);
+        *row = self.row(s, index);
+        self.changed_rows += usize::from(row.tag != Tag::Equal);
+        self.summary(false)
+    }
+
+    fn summary(&self, limited: bool) -> String {
+        let sizes = self.bytes.each_ref().map(Vec::len);
+        let changed = self.changed_rows;
         let mut summary = format!(
             "左 {} 字节    右 {} 字节    {changed} 个差异行",
             sizes[0], sizes[1]
@@ -567,7 +627,7 @@ impl HexFiles {
         if limited {
             summary.push_str(" · 内容对齐未覆盖全部差异");
         }
-        (rows, summary)
+        summary
     }
     pub fn replace_line(&mut self, side: usize, line: usize, value: &[u8]) -> Result<()> {
         let range = self.range(side, line);
@@ -771,7 +831,13 @@ impl Picture {
     }
 }
 
-pub fn write_hex(hex: &mut HexFiles, side: usize, path: &Path, original: bool) -> Result<()> {
+pub fn write_hex(
+    hex: &mut HexFiles,
+    side: usize,
+    path: &Path,
+    original: bool,
+    protection: &crate::vfs::Protection,
+) -> Result<()> {
     if original {
         let on_disk = std::fs::read(path).context("读取原文件失败")?;
         ensure!(
@@ -779,6 +845,7 @@ pub fn write_hex(hex: &mut HexFiles, side: usize, path: &Path, original: bool) -
             "磁盘文件已改变，请另存为"
         );
     }
+    protection.backup(path)?;
     std::fs::write(path, &hex.bytes[side])?;
     hex.saved[side] = Some(blake3::hash(&hex.bytes[side]));
     Ok(())

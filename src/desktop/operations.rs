@@ -1,6 +1,6 @@
 use super::*;
 use crate::gui::grid::SyncChoice;
-use crate::{fsscan::Filter, sync, vfs};
+use crate::{sync, vfs};
 use anyhow::{bail, ensure, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -150,7 +150,7 @@ impl Spec {
         ensure!(self.can_write_member(side), "此后端只支持另存为");
         let _lock = SAVES.lock().map_err(|_| anyhow::anyhow!("保存失败"))?;
         self.validate_member(side)?;
-        let fs = vfs::open(root)?;
+        let fs = self.protection.open(root)?;
         let member = &self.member[side];
         let current = fs.hash(member)?;
         let digest = blake3::hash(bytes);
@@ -194,8 +194,7 @@ impl Spec {
                 "同步目录不能相同或相互包含"
             );
         }
-        let mut filter = Filter::new(&self.includes, &self.excludes)?;
-        filter.folder = self.folder.clone();
+        let filter = self.folder_filter()?;
         let (left, right) = (vfs::open(left)?, vfs::open(right)?);
         sync::build_preview(
             self.sync_mode.arg(),
@@ -231,7 +230,7 @@ impl Spec {
             })
             .collect::<Result<Vec<_>>>()?;
         let [left, right] = self.paths();
-        let (left, right) = (vfs::open(left)?, vfs::open(right)?);
+        let (left, right) = (self.protection.open(left)?, self.protection.open(right)?);
         let mut run = SyncRun::default();
         progress(0);
         for action in actions {
@@ -251,14 +250,19 @@ impl Spec {
                     let roots = self.paths().map(Path::new);
                     let src = roots[1 - to].join(src_rel.as_deref().unwrap_or(&rel));
                     let dst = roots[to].join(&rel);
-                    super::super::permissions::copy(
-                        &src,
-                        &dst,
-                        self.copy_permissions,
-                        self.copy_short_names,
-                    )
-                    .err()
-                    .map(|e| format!("{rel} · {e}"))
+                    self.protection
+                        .backup(&dst)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|_| {
+                            super::super::permissions::copy(
+                                &src,
+                                &dst,
+                                self.copy_permissions,
+                                self.copy_short_names,
+                            )
+                        })
+                        .err()
+                        .map(|e| format!("{rel} · {e}"))
                 }
                 SyncAction::Generated(op) => sync::execute_op(&op, &*left, &*right)
                     .map(|error| format!("{} · {error}", op.describe())),
@@ -340,7 +344,7 @@ impl Page {
             cx.notify();
             return;
         };
-        let spec = directory.spec.clone();
+        let spec = directory.spec.for_disk(cx);
         if !confirm(&format!(
             "将 {} 复制到 {}？目标文件将被覆盖。",
             file.side_path(1 - to).unwrap(),
@@ -533,7 +537,7 @@ impl Page {
         )) {
             return;
         }
-        let spec = self.spec.clone();
+        let spec = self.spec.for_disk(cx);
         let total = rows.len();
         let (sender, mut progress) = tokio::sync::watch::channel(0);
         let pause = SyncPause::default();
@@ -631,6 +635,7 @@ impl Page {
             return;
         };
         let format = ext(&target.to_string_lossy());
+        let protection = settings::Settings::protection(cx);
         if let Some(data) = &self.grid.data.directory {
             let [left, right] = self.spec.paths().map(str::to_owned);
             let data = data.clone();
@@ -649,15 +654,16 @@ impl Page {
                         limits,
                     ),
                 };
+                protection.backup(&target)?;
                 std::fs::write(&target, body)?;
                 Ok(format!("已导出 {}", target.display()))
             });
             return;
         }
-        match self
-            .report_content(&format)
-            .and_then(|body| Ok(std::fs::write(&target, body)?))
-        {
+        match self.report_content(&format).and_then(|body| {
+            protection.backup(&target)?;
+            Ok(std::fs::write(&target, body)?)
+        }) {
             Ok(()) => self.status = format!("已导出 {}", target.display()),
             Err(e) => error(e),
         }
@@ -730,9 +736,10 @@ impl Page {
                 .set_file_name("folder.bcr-snapshot.json")
                 .save_file()
             {
-                let (includes, excludes) = (self.spec.includes.clone(), self.spec.excludes.clone());
+                let spec = self.spec.for_disk(cx);
                 self.run_disk_job(w, cx, "正在保存快照…", false, move || {
-                    vfs::snapshot::save(&source, &path, &Filter::new(&includes, &excludes)?)?;
+                    spec.protection.backup(&path)?;
+                    vfs::snapshot::save(&source, &path, &spec.folder_filter()?)?;
                     Ok(format!("已保存快照 {}", path.display()))
                 });
             }
@@ -1058,7 +1065,13 @@ impl Page {
                     }) else {
                         bail!("该偏移不在当前列表中")
                     };
-                    self.grid.select(i, false, false);
+                    if self.spec.hex_mode == hex_mode::HexValueMode::Raw
+                        && offset < hex.bytes[side].len()
+                    {
+                        self.select_byte(i, side, offset, cx);
+                    } else {
+                        self.grid.select(i, false, false);
+                    }
                     self.grid.scroll.scroll_to_item(i, ScrollStrategy::Center);
                     return Ok(());
                 }
@@ -1518,14 +1531,25 @@ impl Page {
                     && target.exists()
                     && target.canonicalize().ok() == Path::new(path).canonicalize().ok()));
         let result = if let Some(hex) = self.grid.data.hex.as_mut() {
-            formats::write_hex(hex, side, &target, original)
+            formats::write_hex(
+                hex,
+                side,
+                &target,
+                original,
+                &settings::Settings::protection(cx),
+            )
         } else if let Some(table) = self.grid.data.table.as_mut() {
             let value = if self.modified[side] {
                 table.serialize(side)
             } else {
                 table.sources[side].file.text.clone()
             };
-            table.sources[side].save(&target, value, original)
+            table.sources[side].save(
+                &target,
+                value,
+                original,
+                &settings::Settings::protection(cx),
+            )
         } else {
             return;
         };
@@ -1546,6 +1570,7 @@ impl Page {
                     table.mark_saved(side);
                 }
                 self.status = format!("已保存 {}", target.display());
+                self.refresh_parent(cx);
             }
             Err(e) => error(e),
         }
@@ -1682,7 +1707,10 @@ impl Page {
                     cx.notify();
                     return;
                 }
-                match std::fs::write(&target, text.as_bytes()) {
+                match settings::Settings::protection(cx)
+                    .backup(&target)
+                    .and_then(|_| std::fs::write(&target, text.as_bytes()))
+                {
                     Ok(()) => {
                         p.spec.out = target.to_string_lossy().into_owned();
                         p.grid.mark_merge_saved();
@@ -2036,6 +2064,7 @@ impl Page {
         };
         [self.spec.left, self.spec.right] = paths;
         self.spec.folder.pairs.clear();
+        self.spec.child_rules.clear();
         self.reload(w, cx)
     }
 
@@ -2120,10 +2149,10 @@ impl Page {
         )) {
             return;
         }
-        let (spec, preview) = (self.spec.clone(), plan.clone());
+        let (spec, preview) = (self.spec.for_disk(cx), plan.clone());
         let overrides = self.grid.data.folder_overrides.clone();
         self.run_disk_job(w, cx, "正在合并…", false, move || {
-            let filter = Filter::new(&spec.includes, &spec.excludes)?;
+            let filter = spec.folder_filter()?;
             let base = spec.merge_base()?;
             let mut plan = crate::merge3::build_folder_plan(
                 base.as_deref(),
@@ -2246,8 +2275,9 @@ impl Page {
         {
             return;
         }
+        let protection = settings::Settings::protection(cx);
         self.run_disk_job(w, cx, "正在删除…", true, move || {
-            let backend = vfs::open(&path)?;
+            let backend = protection.open(&path)?;
             let mut errors = Vec::new();
             for rel in &rels {
                 if let Err(e) = backend.delete(rel) {
@@ -2443,6 +2473,10 @@ mod tests {
             left: left.display().to_string(),
             right: right.display().to_string(),
             sync_mode: super::SyncMode::TwoWay,
+            protection: crate::vfs::Protection {
+                backup_dir: Some(tmp.path().join("versions")),
+                recycle: false,
+            },
             folder: crate::fsscan::FolderRules {
                 pairs: vec![["left.txt".into(), "right.txt".into()]],
                 ..Default::default()
@@ -2465,6 +2499,16 @@ mod tests {
         assert_eq!(result.completed, 3);
         assert!(result.failures.is_empty());
         assert_eq!(std::fs::read(left.join("left.txt")).unwrap(), b"new");
+        let version = std::fs::read_dir(tmp.path().join("versions"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read(version.join("content/left.txt")).unwrap(),
+            b"old"
+        );
         assert!(!left.join("right.txt").exists());
         assert!(!left.join("delete-left").exists());
         assert!(!right.join("delete-right").exists());

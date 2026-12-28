@@ -78,17 +78,58 @@ pub(super) fn image_asset(img: image::RgbaImage) -> Result<Arc<Image>> {
         bytes.into_inner(),
     )))
 }
+impl Spec {
+    // Never include the backup store when comparing or synchronizing a
+    // containing directory (e.g. HOME). Use identical exclusions on both sides.
+    pub(super) fn folder_filter(&self) -> Result<Filter> {
+        let mut excludes = self.excludes.clone();
+        if matches!(
+            self.kind,
+            Kind::Dir | Kind::Sync | Kind::FolderMerge | Kind::FindFiles
+        ) {
+            let store = self
+                .protection
+                .backup_dir
+                .clone()
+                .unwrap_or_else(settings::Settings::backup_dir);
+            if let Ok(store) = store.canonicalize() {
+                for root in [&self.left, &self.right, &self.base] {
+                    if root.is_empty() || vfs::is_remote(root) {
+                        continue;
+                    }
+                    let Ok(root) = Path::new(root).canonicalize() else {
+                        continue;
+                    };
+                    if let Ok(path) = store.strip_prefix(root) {
+                        if !path.as_os_str().is_empty() {
+                            let name = globset::escape(
+                                &path
+                                    .to_string_lossy()
+                                    .replace(std::path::MAIN_SEPARATOR, "/"),
+                            );
+                            excludes.extend([format!("{name}/**"), name]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut filter = Filter::new(&self.includes, &excludes)?;
+        filter.folder = self.folder.clone();
+        Ok(filter)
+    }
+}
+
 impl Data {
     pub fn load(s: &Spec) -> Result<Self> {
         let mut d = Self::default();
         let [l, r] = s.paths();
-        let mut filter = Filter::new(&s.includes, &s.excludes)?;
-        filter.folder = s.folder.clone();
+        let filter = s.folder_filter()?;
         match s.kind {
             Kind::Dir => {
-                let content = s.compare_content.unwrap_or(true) || s.dir_text_rules;
+                let has_rules = s.dir_text_rules || !s.child_rules.is_empty();
+                let content = s.compare_content.unwrap_or(true) || has_rules;
                 let moves = s.detect_moves.unwrap_or(false);
-                let result = if s.dir_text_rules {
+                let result = if has_rules {
                     let [left, right] = [vfs::open(l)?, vfs::open(r)?];
                     let mut result = compare::compare_vfs_with_cache(
                         &*left,
@@ -101,7 +142,7 @@ impl Data {
                         false,
                         false,
                     )?;
-                    compare_directory_text(s, [&*left, &*right], &mut result)?;
+                    compare_directory_rules(s, [&*left, &*right], &mut result)?;
                     result
                 } else if s.uncached || s.folder.active() || s.dir_attributes {
                     compare::compare_vfs_with_cache(
@@ -503,7 +544,7 @@ impl Data {
         let right = vfs::open(&s.right)?;
         if let Some(side) = side {
             let merges = merge3::in_place_merges(base.as_deref(), &*left, &*right, plan)?;
-            let destination = vfs::LocalVfs::new(&out)?;
+            let destination = vfs::LocalVfs::new(&out)?.protected(&s.protection);
             use vfs::Vfs as _;
             for item in plan {
                 match (item.op.as_str(), item.from.as_deref()) {
@@ -512,7 +553,11 @@ impl Data {
                         if !destination.exists(&item.rel)?
                             || !vfs::content_equal_vfs(source, &destination, &item.rel)?
                         {
-                            write_merge_result(&out.join(&item.rel), &source.read(&item.rel)?)?;
+                            write_merge_result(
+                                &s.protection,
+                                &out.join(&item.rel),
+                                &source.read(&item.rel)?,
+                            )?;
                         }
                     }
                     ("delete", _) if destination.exists(&item.rel)? => {
@@ -522,7 +567,7 @@ impl Data {
                 }
             }
             for (path, bytes) in merges {
-                write_merge_result(&out.join(path), &bytes)?;
+                write_merge_result(&s.protection, &out.join(path), &bytes)?;
             }
             return Ok(0);
         }
@@ -531,7 +576,7 @@ impl Data {
             base.as_deref(),
             &*left,
             &*right,
-            &vfs::LocalVfs::new(&out)?,
+            &vfs::LocalVfs::new(&out)?.protected(&s.protection),
             plan,
             similar::Algorithm::Patience,
             false,
@@ -540,7 +585,7 @@ impl Data {
     }
 }
 
-fn write_merge_result(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_merge_result(protection: &vfs::Protection, path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     let parent = path
         .parent()
@@ -556,11 +601,12 @@ fn write_merge_result(path: &Path, bytes: &[u8]) -> Result<()> {
         temporary.as_file().set_permissions(meta.permissions())?;
     }
     temporary.write_all(bytes)?;
+    protection.backup(path)?;
     temporary.persist(path)?;
     Ok(())
 }
 
-fn compare_directory_text(
+fn compare_directory_rules(
     s: &Spec,
     sides: [&dyn vfs::Vfs; 2],
     result: &mut compare::CompareResult,
@@ -584,38 +630,89 @@ fn compare_directory_text(
             continue;
         }
         let paths = [entry.side_path(0).unwrap(), entry.side_path(1).unwrap()];
-        let sources = std::array::from_fn(|side| -> Result<_> {
-            let path = paths[side];
-            let root = Path::new(s.paths()[side]);
-            if let Some(rule) = s
-                .file_format(path)
-                .filter(|rule| !rule.converter.is_empty() && root.is_dir())
-            {
-                let path = root.join(path);
-                let source = file_formats::convert(&path.to_string_lossy(), rule)?;
-                return Ok(source.file);
-            }
-            let bytes = sides[side].read(path)?;
-            ensure!(
-                limit == 0 || bytes.len() as u64 <= limit,
-                "文件超过文本大小上限"
-            );
-            Ok(crate::encoding::decode(&bytes))
-        });
-        let [Ok(left), Ok(right)] = sources else {
-            continue;
-        };
-        if left.is_binary || right.is_binary {
+        let mut child = s.child_spec(paths.map(Some), &s.formats);
+        let scoped = s.apply_child_rule(&mut child, paths);
+        if !scoped && !s.dir_text_rules {
             continue;
         }
-        let model = s.compare_text_files([left.text, right.text], &[], paths)?;
-        if model.changes.is_empty() {
+        let equivalent = if scoped && child.kind == Kind::Csv {
+            TableFiles::load(&child)
+                .map(|mut table| table.equivalent(child.csv_key.as_deref(), &child.table_rules))
+        } else if scoped {
+            child.formats = s.formats.clone();
+            page::load_sources(&child, |side| {
+                let bytes = sides[side].read(paths[side])?;
+                ensure!(
+                    limit == 0 || bytes.len() as u64 <= limit,
+                    "文件超过文本大小上限"
+                );
+                Ok(bytes)
+            })
+            .and_then(|sources| {
+                if sources.iter().any(|src| src.file.is_binary) {
+                    return Ok(false);
+                }
+                let names = [0, 1].map(|side| {
+                    if child.member[side].is_empty() {
+                        child.paths()[side]
+                    } else {
+                        paths[side]
+                    }
+                });
+                Ok(child
+                    .compare_text_files(sources.map(|src| src.file.text), &[], names)?
+                    .changes
+                    .is_empty())
+            })
+        } else {
+            directory_text_equal(s, sides, paths, limit)
+        };
+        let same = match equivalent {
+            Ok(same) => same,
+            Err(e) => {
+                result
+                    .warnings
+                    .push(format!("{} · 规则比较失败 · {e:#}", entry.rel));
+                continue;
+            }
+        };
+        if same {
             entry.status = FileStatus::Same;
             result.stats.differ -= 1;
             result.stats.same += 1;
         }
     }
     Ok(())
+}
+
+fn directory_text_equal(
+    s: &Spec,
+    sides: [&dyn vfs::Vfs; 2],
+    paths: [&str; 2],
+    limit: u64,
+) -> Result<bool> {
+    let [a, b] = [0, 1].map(|side| -> Result<_> {
+        let path = paths[side];
+        let root = Path::new(s.paths()[side]);
+        if let Some(rule) = s
+            .file_format(path)
+            .filter(|rule| !rule.converter.is_empty() && root.is_dir())
+        {
+            return Ok(file_formats::convert(&root.join(path).to_string_lossy(), rule)?.file);
+        }
+        let bytes = sides[side].read(path)?;
+        ensure!(
+            limit == 0 || bytes.len() as u64 <= limit,
+            "文件超过文本大小上限"
+        );
+        Ok(crate::encoding::decode(&bytes))
+    });
+    let [left, right] = [a?, b?];
+    Ok(!left.is_binary
+        && !right.is_binary
+        && s.compare_text_files([left.text, right.text], &[], paths)?
+            .changes
+            .is_empty())
 }
 
 fn validate_merge_paths(out: &Path, plan: &[merge3::Merge3PlanItem]) -> Result<()> {
@@ -678,6 +775,7 @@ type MergeChoices = Vec<(Resolution, Vec<Option<Resolution>>, bool)>;
 
 #[derive(Default)]
 pub struct Grid {
+    pub byte_cursor: Option<ByteCursor>,
     pub data: Data,
     pub visible: Vec<usize>,
     pub selected: BTreeSet<usize>,
@@ -692,6 +790,13 @@ pub struct Grid {
     merge_redo: Vec<MergeChoices>,
     merge_saved: Option<MergeChoices>,
 }
+#[derive(Clone, Copy)]
+pub struct ByteCursor {
+    pub side: usize,
+    pub offset: usize,
+    pub high: Option<u8>,
+}
+
 impl Grid {
     fn merge_choices(&self) -> MergeChoices {
         self.data
@@ -770,6 +875,7 @@ impl Grid {
     }
 
     pub fn filter(&mut self, filter: usize, query: &str) {
+        self.byte_cursor = None;
         let q = query.to_lowercase();
         self.visible.clear();
         self.selected.clear();
@@ -812,6 +918,7 @@ impl Grid {
         }
     }
     pub fn select(&mut self, i: usize, shift: bool, multi: bool) {
+        self.byte_cursor = None;
         if !multi {
             self.selected.clear()
         }
@@ -1013,7 +1120,7 @@ pub(super) fn copy_folder_files(s: &Spec, to: usize, files: &[FileEntry]) -> Res
         );
     }
     if paths.iter().any(|p| vfs::is_remote(p)) {
-        let (from, dest) = (vfs::open(paths[1 - to])?, vfs::open(paths[to])?);
+        let (from, dest) = (vfs::open(paths[1 - to])?, s.protection.open(paths[to])?);
         ensure!(from.describe() != dest.describe(), "两侧目录相同");
         for &(_, target, matched) in &selected {
             ensure!(
@@ -1070,6 +1177,7 @@ pub(super) fn copy_folder_files(s: &Spec, to: usize, files: &[FileEntry]) -> Res
         files.push((src, dst))
     }
     for (src, dst) in &files {
+        s.protection.backup(dst)?;
         std::fs::create_dir_all(dst.parent().unwrap())?;
         #[cfg(windows)]
         if s.copy_permissions || s.copy_short_names {

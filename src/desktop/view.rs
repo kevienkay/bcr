@@ -96,6 +96,9 @@ impl Page {
         std::mem::swap(&mut self.spec.left, &mut self.spec.right);
         self.spec.member.swap(0, 1);
         self.spec.table_parts.swap(0, 1);
+        for rule in &mut self.spec.child_rules {
+            rule.swap();
+        }
         self.spec.missing_part.swap(0, 1);
         for rule in &mut self.spec.replacements {
             rule.swap(0, 1);
@@ -1229,6 +1232,91 @@ impl Page {
                                         )
                                         .into_any_element()
                                 }),
+                        );
+                }
+                if let Some(hex) = self
+                    .grid
+                    .data
+                    .hex
+                    .as_ref()
+                    .filter(|_| self.spec.hex_mode == hex_mode::HexValueMode::Raw)
+                {
+                    let row = self.grid.visible[i];
+                    let start = hex.range(side, row).start;
+                    let bytes = hex.line(side, row);
+                    let other = hex.line(1 - side, row);
+                    if bytes.is_empty() {
+                        return d;
+                    }
+                    return d
+                        .gap_0()
+                        .px_1()
+                        .font_family("monospace")
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .flex_shrink_0()
+                                .child(hex_mode::format_offset(start, !self.spec.hex_decimal)),
+                        )
+                        .children((0..16).map(|col| {
+                            let cell = div()
+                                .id(("hex-byte", (row * 16 + col) * 2 + side))
+                                .test_support()
+                                .w(px(20.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(col == 8, |d| d.ml_1());
+                            let Some(&value) = bytes.get(col) else {
+                                return cell;
+                            };
+                            let offset = start + col;
+                            let cursor = self
+                                .grid
+                                .byte_cursor
+                                .filter(|c| c.side == side && c.offset == offset);
+                            let label = cursor.and_then(|c| c.high).map_or_else(
+                                || format!("{value:02X}"),
+                                |high| format!("{high:X}_"),
+                            );
+                            cell.cursor_pointer()
+                                .when(other.get(col) != Some(&value), |d| {
+                                    d.bg(rgb(0xe59436).opacity(0.32))
+                                })
+                                .when(cursor.is_some(), |d| {
+                                    d.bg(rgb(0xffda68)).text_color(rgb(0x181818))
+                                })
+                                .hover(|d| d.bg(rgb(0x6686da).opacity(0.45)))
+                                .child(label)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |p, e: &MouseDownEvent, w, cx| {
+                                        if e.modifiers.shift
+                                            || e.modifiers.platform
+                                            || e.modifiers.control
+                                            || p.loading
+                                            || p.busy
+                                        {
+                                            return;
+                                        }
+                                        p.focus.focus(w, cx);
+                                        p.select_byte(i, side, offset, cx);
+                                        cx.stop_propagation();
+                                        w.prevent_default();
+                                    }),
+                                )
+                        }))
+                        .child(
+                            div().ml_2().truncate().child(
+                                bytes
+                                    .iter()
+                                    .copied()
+                                    .map(hex_mode::ascii_byte)
+                                    .collect::<String>(),
+                            ),
                         );
                 }
                 if (dir || r.group.is_some()) && !s.is_empty() {

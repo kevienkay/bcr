@@ -11,10 +11,15 @@ use gpui_kit::component::input::{
 };
 use std::{rc::Rc, time::Duration};
 
+#[path = "child_rules.rs"]
+mod child_rules;
+pub(super) use child_rules::ChildRule;
 #[path = "advanced.rs"]
 mod advanced;
 #[path = "edit_commands.rs"]
 mod edit_commands;
+#[path = "hex_edit.rs"]
+mod hex_edit;
 #[path = "locations.rs"]
 mod locations;
 #[path = "operations.rs"]
@@ -28,6 +33,56 @@ enum Loaded {
     Text(Box<([Source; 2], Model)>),
     Grid(Kind, Box<Data>),
 }
+pub(super) fn load_sources(
+    spec: &Spec,
+    read_bytes: impl Fn(usize) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<[Source; 2]> {
+    let inspection = spec.inspection();
+    let [a, b] = [0, 1].map(|side| {
+        let path = spec.file_name(side);
+        if spec.kind == Kind::Diff && spec.member[side].is_empty() {
+            if let Some(rule) = spec
+                .file_format(path)
+                .filter(|rule| !rule.converter.is_empty())
+            {
+                crate::encoding::check_size(path)?;
+                let original = blake3::hash(&std::fs::read(path)?);
+                let mut source = super::file_formats::convert(path, rule)?;
+                source.digest = Some(original);
+                return Ok(source);
+            }
+        }
+        #[cfg(windows)]
+        if matches!(inspection, Some(super::inspect::Format::Registry))
+            && path.starts_with(super::registry::SCHEME)
+        {
+            let text = super::registry::read(path)?;
+            let mut source = Source::decode(text.as_bytes());
+            source.writable = false;
+            return Ok(source);
+        }
+        let document = spec.kind != Kind::Patch && super::document_import::supports(path);
+        if !path.is_empty() && (inspection.is_some() || document) {
+            if spec.member[side].is_empty() {
+                crate::encoding::check_size(path)?;
+            }
+            let bytes = read_bytes(side)?;
+            let text = match inspection {
+                Some(format) => format.text(&bytes)?,
+                None => super::document_import::text(path, &bytes)?,
+            };
+            let mut source = Source::decode(text.as_bytes());
+            source.writable = false;
+            return Ok(source);
+        }
+        if !spec.member[side].is_empty() {
+            Ok(Source::decode(&read_bytes(side)?))
+        } else {
+            Source::read(spec.paths()[side])
+        }
+    });
+    Ok([a?, b?])
+}
 fn read(spec: &Spec) -> anyhow::Result<Loaded> {
     if let Some(text) = &spec.initial_text {
         let sources = text.each_ref().map(|s| Source::decode(s.as_bytes()));
@@ -38,51 +93,7 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
     }
     match spec.kind {
         Kind::Diff | Kind::Edit | Kind::Patch => {
-            let inspection = spec.inspection();
-            let [a, b] = [0, 1].map(|side| {
-                let path = spec.file_name(side);
-                if spec.kind == Kind::Diff && spec.member[side].is_empty() {
-                    if let Some(rule) = spec
-                        .file_format(path)
-                        .filter(|rule| !rule.converter.is_empty())
-                    {
-                        crate::encoding::check_size(path)?;
-                        let original = blake3::hash(&std::fs::read(path)?);
-                        let mut source = super::file_formats::convert(path, rule)?;
-                        source.digest = Some(original);
-                        return Ok(source);
-                    }
-                }
-                #[cfg(windows)]
-                if matches!(inspection, Some(super::inspect::Format::Registry))
-                    && path.starts_with(super::registry::SCHEME)
-                {
-                    let text = super::registry::read(path)?;
-                    let mut source = Source::decode(text.as_bytes());
-                    source.writable = false;
-                    return Ok(source);
-                }
-                let document = spec.kind != Kind::Patch && super::document_import::supports(path);
-                if !path.is_empty() && (inspection.is_some() || document) {
-                    if spec.member[side].is_empty() {
-                        crate::encoding::check_size(path)?;
-                    }
-                    let bytes = spec.read_bytes(side)?;
-                    let text = match inspection {
-                        Some(format) => format.text(&bytes)?,
-                        None => super::document_import::text(path, &bytes)?,
-                    };
-                    let mut source = Source::decode(text.as_bytes());
-                    source.writable = false;
-                    return Ok(source);
-                }
-                if !spec.member[side].is_empty() {
-                    Ok(Source::decode(&spec.read_bytes(side)?))
-                } else {
-                    Source::read(spec.paths()[side])
-                }
-            });
-            let mut sources = [a?, b?];
+            let mut sources = load_sources(spec, |side| spec.read_bytes(side))?;
             if sources.iter().any(|s| s.file.is_binary) {
                 return Ok(Loaded::Grid(
                     Kind::Hex,
@@ -107,6 +118,11 @@ fn read(spec: &Spec) -> anyhow::Result<Loaded> {
 }
 
 impl Spec {
+    fn for_disk(&self, cx: &App) -> Self {
+        let mut spec = self.clone();
+        spec.protection = settings::Settings::protection(cx);
+        spec
+    }
     fn inspection(&self) -> Option<super::inspect::Format> {
         if self.kind == Kind::Diff {
             return super::inspect::Format::pair([self.file_name(0), self.file_name(1)]);
@@ -900,7 +916,7 @@ impl Page {
                 files.len(),
                 self.spec.paths()[to]
             )) {
-                let spec = self.spec.clone();
+                let spec = self.spec.for_disk(cx);
                 self.run_disk_job(w, cx, "正在复制…", true, move || {
                     let count = super::grid::copy_folder_files(&spec, to, &files)?;
                     Ok(format!("已复制 {count} 个文件"))
@@ -1012,13 +1028,19 @@ impl Page {
             (bytes, source.digest, Some(text))
         };
         let Some(expected) = expected else { return };
-        let spec = self.spec.clone();
+        let spec = self.spec.for_disk(cx);
         self.busy = true;
         self.status = "正在保存并校验…".into();
         cx.notify();
         let job = cx.background_spawn(async move {
             if let Some(rule) = rule {
-                file_formats::save_converted(Path::new(spec.paths()[side]), &rule, &bytes, expected)
+                file_formats::save_converted(
+                    Path::new(spec.paths()[side]),
+                    &rule,
+                    &bytes,
+                    expected,
+                    &spec.protection,
+                )
             } else {
                 spec.write_member(side, expected, &bytes)
             }
@@ -1038,6 +1060,7 @@ impl Page {
                             p.modified[side] = hex.is_modified(side);
                         }
                         p.status = format!("已保存 {}", p.spec.file_name(side));
+                        p.refresh_parent(cx);
                     }
                     Err(e) => p.status = format!("保存失败 · {e:#}"),
                 }
@@ -1096,7 +1119,7 @@ impl Page {
             return;
         }
         let value = self.editors[side].read(cx).value().to_string();
-        match self.sources[side].save(&target, value, same) {
+        match self.sources[side].save(&target, value, same, &settings::Settings::protection(cx)) {
             Ok(()) => {
                 if !same {
                     self.spec.folder_review = None;
@@ -1109,7 +1132,8 @@ impl Page {
                     self.spec.right = p
                 }
                 self.modified[side] = false;
-                self.status = format!("已保存 {}", target.display())
+                self.status = format!("已保存 {}", target.display());
+                self.refresh_parent(cx);
             }
             Err(e) => error(e),
         }
@@ -1357,6 +1381,7 @@ impl Page {
         if self.spec.paths()[side] != path {
             self.spec.folder_review = None;
             self.spec.folder.pairs.clear();
+            self.spec.child_rules.clear();
             self.spec.table_parts = [0, 0];
             self.spec.manual_parts = false;
             self.spec.missing_part = [false, false];
@@ -1445,35 +1470,13 @@ impl Page {
         if rel.iter().all(Option::is_none) {
             return None;
         }
-        let mut spec = if !paths.iter().all(|p| Path::new(p).is_dir()) {
-            Spec {
-                left: rel[0].map_or_else(String::new, |_| paths[0].to_owned()),
-                right: rel[1].map_or_else(String::new, |_| paths[1].to_owned()),
-                member: rel.map(|p| p.unwrap_or_default().to_owned()),
-                ..Default::default()
-            }
-        } else {
-            let [l, r] = [0, 1].map(|side| {
-                rel[side].map(|p| Path::new(paths[side]).join(p).display().to_string())
-            });
-            match (l, r) {
-                (Some(l), Some(r)) => {
-                    let mut spec = Spec::pair(l, r);
-                    if let Some(settings) = cx.try_global::<settings::Settings>() {
-                        settings.apply_file_viewer(&mut spec);
-                    }
-                    spec
-                }
-                (l, r) => Spec {
-                    kind: Kind::Edit,
-                    left: l.or(r).unwrap_or_default(),
-                    ..Default::default()
-                },
-            }
-        };
-        spec.opts = self.spec.opts.clone();
-        spec.importance = self.spec.importance.clone();
-        spec.replacements = self.spec.replacements.clone();
+        let formats = cx
+            .try_global::<settings::Settings>()
+            .map_or(&self.spec.formats, |s| &s.file_formats);
+        let mut spec = self.spec.child_spec(rel, formats);
+        if let [Some(l), Some(r)] = rel {
+            self.spec.apply_child_rule(&mut spec, [l, r]);
+        }
         Some(spec)
     }
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -1517,6 +1520,11 @@ impl Page {
                 .any(|p| p.read(cx).focus_handle(cx).is_focused(w))
             && !self.output.read(cx).focus_handle(cx).is_focused(w)
         {
+            if !cmd && !m.alt && self.focus.is_focused(w) && self.hex_key(&k.key, cx) {
+                w.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             use edit_menu::Command::*;
             let op = match k.key.as_str() {
                 "a" if cmd && !m.shift => Some(SelectAll),
@@ -1672,6 +1680,55 @@ mod grid_tests {
             assert_eq!(p.editors[0].read(cx).cursor_position().line, 2);
             assert!(!p.editable());
         });
+    }
+
+    #[gpui_kit::test]
+    fn hex_byte_edit_crosses_rows_and_undo_restores_the_original(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        use crate::gui::tests::open_spec;
+        let path = dir.path().join("bytes.bin");
+        std::fs::write(&path, [0u8; 17]).unwrap();
+        let (window, page) = open_spec(
+            cx,
+            Spec {
+                kind: Kind::Hex,
+                left: path.display().to_string(),
+                right: path.display().to_string(),
+                ..Default::default()
+            },
+        );
+        cx.update_window(window.into(), |_, w, cx| {
+            w.click(("hex-byte", 30usize), cx);
+            w.press("a", cx);
+            assert_eq!(page.read(cx).grid.byte_cursor.unwrap().high, Some(10));
+            assert!(!page.read(cx).modified[0]);
+            w.press("f", cx);
+            let p = page.read(cx);
+            assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[0][15], 0xaf);
+            assert_eq!(p.grid.byte_cursor.unwrap().offset, 16);
+            assert_eq!(p.grid.data.rows[0].tag, Tag::Replace);
+            assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[1][15], 0);
+            w.press("left", cx);
+            w.press("b", cx);
+            w.press("backspace", cx);
+            assert_eq!(page.read(cx).grid.byte_cursor.unwrap().high, None);
+            w.press("delete", cx);
+            assert_eq!(
+                page.read(cx).grid.data.hex.as_ref().unwrap().bytes[0],
+                [0; 16]
+            );
+            page.update(cx, |p, cx| {
+                p.restore_grid(false, cx);
+                assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[0][15], 0xaf);
+                p.restore_grid(false, cx);
+                assert!(!p.modified[0]);
+                assert_eq!(p.grid.data.rows[0].tag, Tag::Equal);
+                p.restore_grid(true, cx);
+                assert_eq!(p.grid.data.hex.as_ref().unwrap().bytes[0][15], 0xaf);
+            });
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), [0; 17]);
     }
 
     #[gpui_kit::test]

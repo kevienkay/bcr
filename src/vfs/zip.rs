@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 
 pub struct ZipVfs {
+    pub(super) backup: RefCell<super::Protection>,
     /// 压缩包路径（仅用于描述）
     path: String,
     /// by_name 需要 &mut，用 RefCell 提供内部可变性；
@@ -47,6 +48,7 @@ impl ZipVfs {
         }
 
         Ok(ZipVfs {
+            backup: Default::default(),
             path: path.to_string(),
             archive: RefCell::new(Some(archive)),
             index: RefCell::new(index),
@@ -60,6 +62,7 @@ impl ZipVfs {
         skip: Option<&str>,
         write_fn: impl FnOnce(&mut zip::ZipWriter<std::fs::File>) -> io::Result<()>,
     ) -> io::Result<()> {
+        super::Protection::backup_archive(&self.backup, &self.path)?;
         // 1. 释放旧句柄并取出旧条目列表
         let mut old = self
             .archive
@@ -334,6 +337,32 @@ mod tests {
             w.write_all(content.as_bytes()).unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[cfg(not(feature = "legacy-egui"))]
+    #[test]
+    fn desktop_batch_backs_up_zip_once_before_first_change() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("test.zip");
+        make_zip(&path);
+        let original = fs::read(&path)?;
+        let root = temp.path().join("saved");
+        let protection = crate::vfs::Protection {
+            backup_dir: Some(root.clone()),
+            recycle: false,
+        };
+        let archive = protection.open(&format!("zip://{}", path.display()))?;
+        assert_eq!(archive.read("a.txt")?, b"hello");
+        assert!(!root.exists());
+        archive.write("a.txt", b"replaced")?;
+        archive.delete("sub/b.txt")?;
+        let versions = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            fs::read(versions[0].path().join("content/test.zip"))?,
+            original
+        );
+        Ok(())
     }
 
     #[test]

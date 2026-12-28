@@ -30,6 +30,7 @@ pub(crate) fn archive_size_limit() -> u64 {
 
 /// 归档虚拟文件系统（全量解压进内存）
 pub struct ArchiveVfs {
+    pub(super) backup: RefCell<super::Protection>,
     /// 归档路径（仅用于描述）
     path: String,
     /// 格式名（tar.gz / tar.bz2 / tar.xz / 7z …）
@@ -48,6 +49,7 @@ impl ArchiveVfs {
         if lower.ends_with(".7z") {
             let files = read_sevenz(path)?;
             return Ok(ArchiveVfs {
+                backup: Default::default(),
                 path: path.to_string(),
                 kind: "7z".to_string(),
                 files: RefCell::new(files),
@@ -96,6 +98,7 @@ impl ArchiveVfs {
         };
         let files = read_tar(&tar_bytes)?;
         Ok(ArchiveVfs {
+            backup: Default::default(),
             path: path.to_string(),
             kind: kind.to_string(),
             files: RefCell::new(files),
@@ -118,6 +121,7 @@ impl ArchiveVfs {
                 ),
             ));
         }
+        super::Protection::backup_archive(&self.backup, &self.path)?;
         {
             let mut files = self.files.borrow_mut();
             modify(&mut files);

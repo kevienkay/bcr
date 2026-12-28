@@ -351,6 +351,7 @@ impl Page {
             }
             SelectAll if self.spec.kind == Kind::Image => self.grid.overlay_selected = true,
             SelectAll => {
+                self.grid.byte_cursor = None;
                 self.grid.selected = (0..self.grid.visible.len()).collect();
                 self.grid.cursor = self
                     .grid
@@ -562,7 +563,16 @@ impl Page {
         let mut changes = Vec::new();
         let mut edits = Vec::new();
         for row in rows {
-            let range = hex.range(side, row);
+            let mut range = hex.range(side, row);
+            if !copy {
+                if let Some(byte) = self
+                    .grid
+                    .byte_cursor
+                    .filter(|c| c.side == side && range.contains(&c.offset))
+                {
+                    range = byte.offset..byte.offset + 1;
+                }
+            }
             let start = range.start;
             if start > size {
                 if copy && !hex.line(1 - side, row).is_empty() {
@@ -632,6 +642,17 @@ impl Page {
                 .read(cx)
                 .selected_value()
                 .to_string();
+        }
+        if let Some(cursor) = self.grid.byte_cursor.filter(|c| c.side == self.side) {
+            if let Some(value) = self
+                .grid
+                .data
+                .hex
+                .as_ref()
+                .and_then(|h| h.bytes[self.side].get(cursor.offset))
+            {
+                return format!("{value:02X}");
+            }
         }
         let mut selection = self.grid.selected.clone();
         if selection.is_empty() {

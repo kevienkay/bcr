@@ -40,6 +40,31 @@ impl Page {
                 )
                 .child(div().text_color(t.muted_foreground).child(hint));
         }
+        if self.spec.folder_review.is_some() && matches!(kind, Kind::Diff | Kind::Csv) {
+            let page = command.clone();
+            let kind_label = if kind == Kind::Diff {
+                "用于本目录所有文本比较"
+            } else {
+                "用于本目录所有表格比较"
+            };
+            bar = bar.child(chip("child-rules", "父目录规则", cx).dropdown_menu(
+                move |mut menu, _, _| {
+                    for (label, pair, remove) in [
+                        ("仅用于当前文件对", true, false),
+                        (kind_label, false, false),
+                        ("清除当前文件对规则", true, true),
+                        ("清除此类比较的默认规则", false, true),
+                    ] {
+                        let page = page.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(tr(label)).on_click(move |_, _, cx| {
+                                let _ = page.update(cx, |p, cx| p.set_child_rule(pair, remove, cx));
+                            }));
+                    }
+                    menu
+                },
+            ));
+        }
         if self.text() {
             let page = command.clone();
             bar = bar.child(chip("text-advanced", "文本操作", cx).dropdown_menu(

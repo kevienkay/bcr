@@ -9,6 +9,7 @@ mod importance;
 mod inspect;
 mod locale;
 mod page;
+mod pe_version;
 #[cfg(windows)]
 mod permissions;
 #[cfg(windows)]
@@ -112,7 +113,11 @@ struct Spec {
     excludes: Vec<String>,
     folder: crate::fsscan::FolderRules,
     dir_text_rules: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    child_rules: Vec<page::ChildRule>,
     dir_attributes: bool,
+    #[serde(skip)]
+    protection: crate::vfs::Protection,
     #[cfg(windows)]
     #[serde(skip)]
     copy_permissions: bool,
@@ -799,8 +804,10 @@ impl Desktop {
                 &std::env::current_dir().unwrap_or_default(),
                 Some("duetdiff-workspace.toml"),
             );
+            let protection = settings::Settings::protection(cx);
             cx.spawn(async move |_, _| {
                 if let Some(path) = prompt.await?? {
+                    protection.backup(&path)?;
                     std::fs::write(path, toml::to_string_pretty(&workspace)?)?;
                 }
                 anyhow::Ok(None)

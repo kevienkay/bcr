@@ -154,6 +154,7 @@ pub(super) fn save_converted(
     rule: &FileFormat,
     bytes: &[u8],
     original: blake3::Hash,
+    protection: &crate::vfs::Protection,
 ) -> Result<blake3::Hash> {
     use std::io::Write;
     let path = path.canonicalize()?;
@@ -175,6 +176,7 @@ pub(super) fn save_converted(
     staged
         .as_file()
         .set_permissions(path.metadata()?.permissions())?;
+    protection.backup(&path)?;
     staged.persist(path)?;
     Ok(blake3::hash(&output))
 }
@@ -313,24 +315,29 @@ mod tests {
             save_converter: "/usr/bin/false".into(),
             ..Default::default()
         };
-        assert!(save_converted(&path, &rule, b"new", old).is_err());
+        assert!(save_converted(&path, &rule, b"new", old, &Default::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         rule.save_converter = "/bin/cat".into();
         rule.converter = "/usr/bin/true".into();
-        assert!(save_converted(&path, &rule, b"new", old).is_err());
+        assert!(save_converted(&path, &rule, b"new", old, &Default::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         rule.converter = "/bin/cat".into();
         let mut source = super::convert(path.to_str().unwrap(), &rule).unwrap();
         assert!(source.conversion.is_some() && source.writable);
         source
-            .save(&tmp.path().join("export.test"), "plain".into(), false)
+            .save(
+                &tmp.path().join("export.test"),
+                "plain".into(),
+                false,
+                &Default::default(),
+            )
             .unwrap();
         assert!(source.conversion.is_none());
         assert_eq!(
-            save_converted(&path, &rule, b"new", old).unwrap(),
+            save_converted(&path, &rule, b"new", old, &Default::default()).unwrap(),
             blake3::hash(b"new")
         );
-        assert!(save_converted(&path, &rule, b"stale", old).is_err());
+        assert!(save_converted(&path, &rule, b"stale", old, &Default::default()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 }

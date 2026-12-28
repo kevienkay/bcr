@@ -36,6 +36,8 @@ pub struct Settings {
     window_size: Option<[f32; 2]>,
     encoding: String,
     max_size: Option<u64>,
+    backup_before_write: bool,
+    recycle_files: bool,
     ignore_whitespace: bool,
     ignore_trailing: bool,
     ignore_case: bool,
@@ -80,6 +82,16 @@ const SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 impl Settings {
+    pub(super) fn backup_dir() -> PathBuf {
+        Self::path().with_file_name(".duetdiff-backups")
+    }
+    pub(super) fn protection(cx: &App) -> crate::vfs::Protection {
+        cx.try_global::<Self>()
+            .map_or_else(Default::default, |s| crate::vfs::Protection {
+                backup_dir: s.backup_before_write.then(Self::backup_dir),
+                recycle: s.recycle_files,
+            })
+    }
     fn path() -> PathBuf {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -129,6 +141,13 @@ impl Settings {
     }
 
     pub(super) fn apply_file_viewer(&self, s: &mut Spec) {
+        Self::select_viewer(&self.file_formats, s)
+    }
+
+    pub(super) fn select_viewer(
+        formats: &std::collections::BTreeMap<String, file_formats::FileFormat>,
+        s: &mut Spec,
+    ) {
         if !matches!(
             s.kind,
             Kind::Diff | Kind::Csv | Kind::Hex | Kind::Image | Kind::Media
@@ -136,7 +155,7 @@ impl Settings {
             return;
         }
         let [left, right] = s.paths().map(|path| {
-            file_formats::matching(&self.file_formats, path).and_then(|rule| {
+            file_formats::matching(formats, path).and_then(|rule| {
                 rule.kind()
                     .or_else(|| (!rule.converter.is_empty()).then_some(Kind::Diff))
             })
@@ -575,6 +594,8 @@ impl Category {
             Self::Rules => &["文本比较", "文件夹比较", "新会话的比较规则"],
             Self::FileFormats => &["匹配文件名", "语法", "查看器", "对齐", "外部转换"],
             Self::Files => &[
+                "备份",
+                "回收站",
                 "编码",
                 "大小上限",
                 "自动检测",
@@ -911,7 +932,38 @@ impl Panel {
                     "Big5",
                     "Shift_JIS",
                 ];
-                body.child(section("编码"))
+                body.child(section("本地文件保护"))
+                    .child(
+                        Checkbox::new("backup-before-write")
+                            .small()
+                            .label(tr("覆盖本地文件前备份"))
+                            .checked(settings.backup_before_write)
+                            .on_change(|&value, w, cx| {
+                                Settings::change(w, cx, |s| s.backup_before_write = value)
+                            }),
+                    )
+                    .child(
+                        Checkbox::new("recycle-files")
+                            .small()
+                            .label(tr("删除本地文件时移入回收站"))
+                            .checked(settings.recycle_files)
+                            .on_change(|&value, w, cx| {
+                                Settings::change(w, cx, |s| s.recycle_files = value)
+                            }),
+                    )
+                    .child(
+                        Button::new("open-backup-folder")
+                            .small()
+                            .label(tr("打开备份目录"))
+                            .on_click(|_, _, cx| {
+                                let dir = Settings::backup_dir();
+                                match std::fs::create_dir_all(&dir) {
+                                    Ok(()) => cx.open_with_system(&dir),
+                                    Err(e) => error(e),
+                                }
+                            }),
+                    )
+                    .child(section("编码"))
                     .children(encodings.chunks(3).map(|row| {
                         div()
                             .flex()
@@ -1254,8 +1306,10 @@ impl Panel {
                     Some("duetdiff-settings.toml"),
                 );
                 let settings = cx.global::<Settings>().clone();
+                let protection = Settings::protection(cx);
                 cx.spawn(async move |_, _| {
                     if let Some(path) = output.await?? {
+                        protection.backup(&path)?;
                         std::fs::write(path, toml::to_string_pretty(&settings)?)?;
                     }
                     Ok(None)

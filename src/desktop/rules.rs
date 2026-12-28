@@ -438,6 +438,17 @@ impl Page {
                             .on_click(cx.listener(|p, _, w, cx| p.apply_patterns(w, cx))),
                     ),
             );
+            if !self.spec.child_rules.is_empty() {
+                bar = bar.child(
+                    Button::new("clear-child-rules")
+                        .small()
+                        .label(format!("清除子比较规则 ({})", self.spec.child_rules.len()))
+                        .on_click(cx.listener(|p, _, w, cx| {
+                            p.spec.child_rules.clear();
+                            p.reload(w, cx);
+                        })),
+                );
+            }
             if matches!(self.spec.kind, Kind::Dir | Kind::Sync) {
                 bar = bar.child(
                     div().flex().flex_wrap().gap_2().items_center().children(
