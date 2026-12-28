@@ -7,14 +7,7 @@ fn main() {
     res.set("ProductName", "DuetDiff");
     res.set("FileDescription", "DuetDiff");
     res.set_icon("assets/duetdiff/duetdiff.ico");
-    res.set_manifest(r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-        <application xmlns="urn:schemas-microsoft-com:asm.v3">
-            <windowsSettings>
-                <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-                <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-            </windowsSettings>
-        </application>
-    </assembly>"#);
+    // GPUI embeds the application manifest, including PerMonitorV2 DPI awareness.
     res.set_language(0x0409); // en-US，避免中文 locale 导致资源解析问题
     if let Err(e) = res.compile() {
         eprintln!("winresource compile failed: {e}");
