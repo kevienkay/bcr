@@ -214,6 +214,8 @@ pub(super) struct Page {
     loading: bool,
     picking: bool,
     path_inputs: [Entity<InputState>; 2],
+    file_picker_bounds: [Bounds<Pixels>; 2],
+    file_history_menu: Option<(usize, Entity<gpui_kit::component::menu::PopupMenu>)>,
     stale: bool,
     wrap: bool,
     rules_open: bool,
@@ -475,6 +477,8 @@ impl Page {
             loading: false,
             picking: false,
             path_inputs,
+            file_picker_bounds: Default::default(),
+            file_history_menu: None,
             stale: false,
             wrap: settings.wrap_text,
             rules_open: false,
@@ -530,6 +534,7 @@ impl Page {
     }
 
     fn reset_view(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.file_history_menu = None;
         self.pending = None;
         self.pending_copy = None;
         self.rules_open = false;
@@ -1605,6 +1610,13 @@ impl Page {
         Some(spec)
     }
     fn keys(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .file_history_menu
+            .as_ref()
+            .is_some_and(|(_, menu)| menu.focus_handle(cx).contains_focused(w, cx))
+        {
+            return;
+        }
         self.remember_pane(w, cx);
         let k = &e.keystroke;
         let m = k.modifiers;
