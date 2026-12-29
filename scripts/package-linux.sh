@@ -6,7 +6,7 @@
 #   默认: target/release/duetdiff  →  dist/
 #
 # 产物:
-#   dist/DuetDiff-<ver>-linux-x86_64.tar.gz    （strip 后二进制与兼容链接）
+#   dist/DuetDiff-<ver>-linux-x86_64.tar.gz    （strip 后二进制）
 #   dist/DuetDiff-<ver>-linux-x86_64.deb       （dpkg-deb，含 .desktop + 图标）
 #   dist/DuetDiff-<ver>-linux-x86_64.rpm       （rpmbuild，含 .desktop + 图标）
 #   dist/DuetDiff-<ver>-linux-x86_64.AppImage  （appimagetool，含 .desktop + 图标）
@@ -35,8 +35,7 @@ APPIMAGE="$OUT_DIR/DuetDiff-${VER}-linux-${ARCH}.AppImage"
 STRIP_DIR="$(mktemp -d)"
 cp "$BIN" "$STRIP_DIR/duetdiff"
 strip "$STRIP_DIR/duetdiff" 2>/dev/null || true
-ln -s duetdiff "$STRIP_DIR/bcr"
-tar czf "$TARBALL" -C "$STRIP_DIR" duetdiff bcr
+tar czf "$TARBALL" -C "$STRIP_DIR" duetdiff
 rm -rf "$STRIP_DIR"
 echo "✓ $TARBALL ($(du -h "$TARBALL" | cut -f1))"
 
@@ -45,7 +44,6 @@ install_desktop() {
   local root="$1"
   mkdir -p "$root/usr/bin" "$root/usr/share/icons/hicolor/256x256/apps" "$root/usr/share/applications"
   install -m755 "$BIN" "$root/usr/bin/duetdiff"
-  ln -s duetdiff "$root/usr/bin/bcr"
   install -m644 assets/duetdiff/duetdiff-256.png "$root/usr/share/icons/hicolor/256x256/apps/duetdiff.png"
   install -m644 assets/duetdiff/duetdiff.desktop "$root/usr/share/applications/duetdiff.desktop"
 }
@@ -102,13 +100,11 @@ mkdir -p %{buildroot}/usr/bin
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
 mkdir -p %{buildroot}/usr/share/applications
 install -m755 %{_sourcedir}/usr/bin/duetdiff %{buildroot}/usr/bin/duetdiff
-ln -s duetdiff %{buildroot}/usr/bin/bcr
 install -m644 %{_sourcedir}/usr/share/icons/hicolor/256x256/apps/duetdiff.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/duetdiff.png
 install -m644 %{_sourcedir}/usr/share/applications/duetdiff.desktop %{buildroot}/usr/share/applications/duetdiff.desktop
 
 %files
 /usr/bin/duetdiff
-/usr/bin/bcr
 /usr/share/icons/hicolor/256x256/apps/duetdiff.png
 /usr/share/applications/duetdiff.desktop
 

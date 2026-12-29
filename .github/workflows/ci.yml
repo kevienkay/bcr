@@ -95,16 +95,31 @@ jobs:
             bash tests/gui_smoke.sh "$BIN"
           fi
 
-      - name: Upload release binary
+      - name: Build macOS disk image
+        if: runner.os == 'macOS'
+        run: bash scripts/package-macos.sh target/release/duetdiff "${{ runner.temp }}/duetdiff-package"
+
+      - name: Verify macOS disk image launch
+        if: runner.os == 'macOS'
+        run: bash tests/macos_bundle_smoke.sh "${{ runner.temp }}/duetdiff-package/"*.dmg
+
+      - name: Upload macOS disk image
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuetDiff-macOS
+          path: ${{ runner.temp }}/duetdiff-package/*.dmg
+          if-no-files-found: error
+
+      - name: Upload DuetDiff executable
+        if: runner.os != 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: DuetDiff-${{ runner.os }}
           path: |
             target/release/duetdiff
             target/release/duetdiff.exe
-            target/release/bcr
-            target/release/bcr.exe
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Acceptance tests (M1-M4)
         shell: bash

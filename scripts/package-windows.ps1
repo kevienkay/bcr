@@ -50,7 +50,6 @@ $Zip = Join-Path $OutDir "$Base.zip"
 $Stage = Join-Path $env:TEMP "bcr-stage-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item $Bin (Join-Path $Stage "duetdiff.exe")
-Copy-Item $Bin (Join-Path $Stage "bcr.exe")
 Copy-Item "assets\duetdiff\duetdiff.ico" (Join-Path $Stage "duetdiff.ico")
 @"
 DuetDiff $Ver - File comparison, merge and folder sync
@@ -145,9 +144,7 @@ $WxsTemplate = @'
 
     <Feature Id="Main" Title="DuetDiff" Level="1">
       <Component Id="C1" Guid="*" Directory="INSTALLDIR">
-        <File Id="F1" Source="duetdiff.exe" KeyPath="yes">
-          <CopyFile Id="LegacyBcr" DestinationDirectory="INSTALLDIR" DestinationName="bcr.exe" />
-        </File>
+        <File Id="F1" Source="duetdiff.exe" KeyPath="yes" />
       </Component>
       <Component Id="ExplorerMenu" Guid="{C606D804-C0D3-4259-AC19-12B4438203DA}" Directory="INSTALLDIR" Win64="yes">
         <RegistryKey Root="HKLM" Key="Software\Classes\*\shell\bcr.Compare">

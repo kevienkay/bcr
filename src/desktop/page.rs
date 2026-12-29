@@ -316,6 +316,7 @@ impl Page {
                     .line_number(!settings.hide_numbers)
                     .show_whitespaces(settings.show_spaces)
                     .soft_wrap(settings.wrap_text)
+                    .scroll_beyond_last_line(Some(0))
                     .folding(false)
                     .searchable(false)
                     .undo_group_interval(Duration::ZERO)

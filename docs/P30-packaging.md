@@ -1,6 +1,6 @@
 # DuetDiff 三平台安装包
 
-`duetdiff` 是默认可执行文件。macOS 与 Linux 安装包提供 `bcr` 兼容链接，Windows 安装包提供 `bcr.exe` 副本。
+发布包只包含 DuetDiff 的应用入口。macOS 的 CI 下载包内是 DMG，打开后从 Finder 启动 `DuetDiff.app`。Windows 和 Linux 的每种安装格式分别下载。
 
 ## 目标
 
@@ -25,18 +25,17 @@
   ```
   DuetDiff.app/Contents/
     Info.plist            # CFBundleIdentifier=com.duetdiff.app, CFBundleVersion=<ver>
-    MacOS/duetdiff        # release 二进制，bcr 为兼容链接
+    MacOS/duetdiff        # release 二进制
     Resources/            # DuetDiff.icns 图标
   ```
-  然后 `hdiutil create -volname DuetDiff -srcfolder DuetDiff.app` 生成 dmg。
-  GUI 应用带 .app 壳双击可启动（egui 无 Bundle 也能跑，但 dmg 需 .app 结构）。
+  脚本将应用与“应用程序”快捷方式一同放入 DMG。双击应用会经 macOS 的 Launch Services 启动。
 - **`scripts/package-linux.sh`**（tar.gz + deb + rpm + AppImage）：
   - tar.gz：strip 后打包
   - deb：`dpkg-deb --build` 组装 `DEBIAN/control`（Package: duetdiff, Version, Architecture: amd64, Depends: libgtk-3-0 libxkbcommon0 libgl1）+ `/usr/bin/duetdiff` + .desktop + 图标
   - rpm：rpmbuild 从 `duetdiff.spec`（自动生成）构建，含 /usr/bin/duetdiff + .desktop + 图标；依赖宿主 rpmbuild（CI 已 `apt install rpm`）
   - AppImage：AppDir 组装（usr/bin/duetdiff + AppRun + .desktop + 图标），appimagetool 打包；依赖 `APPIMAGETOOL` 环境变量指向 appimagetool 二进制
 - **`scripts/package-windows.ps1`**（zip + msi）：
-  - zip：`Compress-Archive`（duetdiff.exe + bcr.exe + duetdiff.ico + README.txt，便携版）
+  - zip：`Compress-Archive`（duetdiff.exe + duetdiff.ico + README.txt，便携版）
   - msi：WiX 完整安装包——WixUI_InstallDir 向导（License 页 + 目录选择 + 完成页）、开始菜单快捷方式、控制面板卸载入口（ARP：Manufacturer/HelpLink/图标）、perMachine + MajorUpgrade 自动升级；需要 `-WixDir` 指向 wix311 解压目录（candle/light）
   - exe 图标：`build.rs` 用 winresource 把 `assets/duetdiff/duetdiff.ico` 嵌入资源节（Windows 构建时自动）
 

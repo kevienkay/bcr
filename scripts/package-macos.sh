@@ -74,7 +74,6 @@ EOF
 cp "$BIN" "$APP/Contents/MacOS/duetdiff"
 chmod +x "$APP/Contents/MacOS/duetdiff"
 
-ln -s duetdiff "$APP/Contents/MacOS/bcr"
 cp assets/duetdiff/duetdiff.icns "$APP/Contents/Resources/DuetDiff.icns"
 
 # 本地临时签名，不含 Developer ID 公证。

@@ -144,6 +144,37 @@ fn wheel_scrolling_synchronizes_both_panes_and_stays_virtualized(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn synchronized_panes_stop_scrolling_at_the_aligned_end(cx: &mut TestAppContext) {
+    let (window, page) = open(cx, fixture(72));
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.scroll(
+            ("input", page.read(cx).editors[1].entity_id()),
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-10000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(cx, window);
+    page.read_with(cx, |p, cx| {
+        let left = p.editors[0].read(cx);
+        let right = p.editors[1].read(cx);
+        assert!(right.scroll_y_f64() < 0.0);
+        assert!((left.scroll_y_f64() - right.scroll_y_f64()).abs() <= 1.0);
+        for editor in [left, right] {
+            let content_height = editor.display_map().display_row_count() as f64
+                * f64::from(f32::from(editor.line_height().unwrap()));
+            let height = f64::from(f32::from(editor.input_bounds().size.height));
+            let content_bottom = content_height + editor.scroll_y_f64();
+            assert!(
+                (content_bottom - height).abs() <= 1.0,
+                "content ends at {content_bottom}px in a {height}px viewport"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn unicode_composition_commit_undo_redo_preserves_text(cx: &mut TestAppContext) {
     let model = engine::compare(["A🦀\n".into(), "A🦀\n".into()], &Default::default()).unwrap();
     let (handle, page) = open(cx, model);

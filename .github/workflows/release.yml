@@ -88,11 +88,60 @@ jobs:
         run: |
           ${{ matrix.script }}
 
-      - name: Upload packages
+      - name: Upload macOS disk image
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: packages-${{ runner.os }}
-          path: dist/*
+          name: packages-macOS-dmg
+          path: dist/DuetDiff-*.dmg
+          if-no-files-found: error
+
+      - name: Upload Windows portable package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Windows-zip
+          path: dist/DuetDiff-*.zip
+          if-no-files-found: error
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Windows-msi
+          path: dist/DuetDiff-*.msi
+          if-no-files-found: error
+
+      - name: Upload Linux portable package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Linux-tar-gz
+          path: dist/DuetDiff-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux DEB package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Linux-deb
+          path: dist/DuetDiff-*.deb
+          if-no-files-found: error
+
+      - name: Upload Linux RPM package
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Linux-rpm
+          path: dist/DuetDiff-*.rpm
+          if-no-files-found: error
+
+      - name: Upload Linux AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-Linux-AppImage
+          path: dist/DuetDiff-*.AppImage
           if-no-files-found: error
 
   checksums:
@@ -106,12 +155,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: packages-*
           merge-multiple: true
 
       - name: Compute SHA256SUMS
         run: |
           cd artifacts
-          find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          find . -maxdepth 1 -name 'DuetDiff-*' -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload SHA256SUMS
@@ -135,17 +185,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            pkg: "*.deb"
             install: sudo dpkg -i ./*.deb
             bin: /usr/bin/duetdiff
           - os: windows-latest
-            pkg: "*.msi"
             install: powershell -File ../scripts/verify-windows-msi.ps1
             bin: "/c/Program Files/DuetDiff/duetdiff.exe"
           - os: macos-latest
-            pkg: "*.dmg"
-            install: mkdir -p "$RUNNER_TEMP/duetdiff-volume" && hdiutil attach ./*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/duetdiff-volume"
-            bin: "" # 由脚本解析挂载卷路径
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -163,31 +208,26 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: packages-*
           merge-multiple: true
 
       - name: Install / extract package
+        if: runner.os != 'macOS'
         shell: bash
         run: |
           cd artifacts
           ${{ matrix.install }}
 
       - name: Version + GUI smoke check
+        if: runner.os != 'macOS'
         shell: bash
         run: |
           cd artifacts
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            APP="$RUNNER_TEMP/duetdiff-volume/DuetDiff.app"
-            BIN="$APP/Contents/MacOS/duetdiff"
-            cmp "$APP/Contents/Resources/DuetDiff.icns" ../assets/duetdiff/duetdiff.icns
-            test "$(plutil -extract CFBundleIdentifier raw "$APP/Contents/Info.plist")" = com.duetdiff.app
-          else
-            BIN="${{ matrix.bin }}"
-          fi
+          BIN="${{ matrix.bin }}"
           VERSION="$("$BIN" --version)"
           [[ "$VERSION" == "DuetDiff "* ]]
-          LEGACY="$(dirname "$BIN")/bcr"
-          if [ "$RUNNER_OS" = "Windows" ]; then LEGACY="$LEGACY.exe"; fi
-          test "$("$LEGACY" --version)" = "$VERSION"
+          test ! -e "$(dirname "$BIN")/bcr"
+          test ! -e "$(dirname "$BIN")/bcr.exe"
           if [ "$RUNNER_OS" = "Linux" ]; then
             cmp /usr/share/icons/hicolor/256x256/apps/duetdiff.png ../assets/duetdiff/duetdiff-256.png
             cmp /usr/share/applications/duetdiff.desktop ../assets/duetdiff/duetdiff.desktop
@@ -196,14 +236,37 @@ jobs:
             bash ../tests/gui_smoke.sh "$BIN"
           fi
 
+      - name: Verify macOS disk image launch
+        if: runner.os == 'macOS'
+        run: bash tests/macos_bundle_smoke.sh artifacts/*.dmg
+
+      - name: Verify Windows portable package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem artifacts -Filter 'DuetDiff-*.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'duetdiff-portable'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $stage
+          $executables = @(Get-ChildItem $stage -Recurse -Filter '*.exe')
+          if ($executables.Count -ne 1 -or $executables[0].Name -ne 'duetdiff.exe') {
+            throw 'The portable ZIP must contain exactly one executable, duetdiff.exe'
+          }
+
       # Linux 附加验证：rpm 内容 + AppImage 可运行（--appimage-extract 免 FUSE）
       - name: Verify rpm + AppImage (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           cd artifacts
-          echo "--- rpm 内容 ---"
-          rpm2cpio ./*.rpm | cpio -t 2>/dev/null | sort
+          test "$(tar -tzf ./*.tar.gz)" = duetdiff
+          RPM_FILES="$(rpm2cpio ./*.rpm | cpio -t 2>/dev/null)"
+          printf '%s\n' "$RPM_FILES"
+          if printf '%s\n' "$RPM_FILES" | grep -Fxq './usr/bin/bcr'; then
+            exit 1
+          fi
           echo "--- AppImage 运行 ---"
           chmod +x ./*.AppImage
-          ./*.AppImage --appimage-extract-and-run --version
+          ./*.AppImage --appimage-extract >/dev/null
+          test ! -e squashfs-root/usr/bin/bcr
+          test ! -L squashfs-root/usr/bin/bcr
+          ./squashfs-root/AppRun --version
