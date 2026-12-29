@@ -31,7 +31,7 @@ impl History {
 }
 
 impl Page {
-    fn focused_input<'a>(&self, w: &Window, cx: &'a App) -> Option<&'a InputState> {
+    pub(super) fn focused_input<'a>(&self, w: &Window, cx: &'a App) -> Option<&'a InputState> {
         [
             &self.search,
             &self.replacement,
@@ -97,6 +97,9 @@ impl Page {
             Undo | Redo if output_focused => true,
             Undo | Redo if self.spec.kind == Kind::Merge => {
                 !self.manual_output(cx) && self.grid.can_restore_merge(cmd == Redo)
+            }
+            Undo | Redo if self.spec.kind == Kind::Diff => {
+                self.editable() && !self.locked && self.text_history.can_replay(cmd == Redo)
             }
             RestoreOutput => self.manual_output(cx),
             Undo => writes || !self.edit_history.undo.is_empty(),
@@ -254,6 +257,10 @@ impl Page {
         if matches!(cmd, Undo | Redo) && self.focused_input(w, cx).is_some() {
             return;
         }
+        if matches!(cmd, Undo | Redo) && self.spec.kind == Kind::Diff {
+            self.restore_text_history(cmd == Redo, w, cx);
+            return;
+        }
         if self.output.read(cx).focus_handle(cx).is_focused(w) {
             if matches!(cmd, Undo | Redo) && !self.manual_output(cx) {
                 self.restore_merge(cmd == Redo, w, cx);
@@ -282,6 +289,7 @@ impl Page {
         }
         let editor = self.editors[self.side.min(1)].clone();
         match cmd {
+            Undo | Redo if self.spec.kind == Kind::Diff => self.run_basic(cmd, w, cx),
             Undo | Redo if self.spec.kind == Kind::Merge => self.restore_merge(cmd == Redo, w, cx),
             RestoreOutput => {
                 let value = self.generated_output.clone();

@@ -30,6 +30,8 @@ mod operations;
 mod registry_tree;
 #[path = "rules.rs"]
 mod rules;
+#[path = "text_history.rs"]
+mod text_history;
 
 enum Loaded {
     Text(Box<([Source; 2], Model)>),
@@ -197,6 +199,7 @@ pub(super) struct Page {
     pub spec: Spec,
     pub focus: FocusHandle,
     pub editors: [Entity<EditorState>; 2],
+    text_history: text_history::TextHistory,
     sources: [Source; 2],
     registry_tree: registry_tree::Tree,
     pub model: Option<Rc<Model>>,
@@ -412,7 +415,12 @@ impl Page {
         for (side, editor) in editors.iter().enumerate() {
             subs.push(
                 cx.observe_in(editor, window, move |this: &mut Self, _, window, cx| {
-                    let selected = this.editors[side].read(cx).is_copyable();
+                    let editor = this.editors[side].read(cx);
+                    let selected = editor.is_copyable();
+                    if this.spec.kind == Kind::Diff && !editor.is_editable() {
+                        // GPUI clears a pane's history when it becomes read-only.
+                        this.text_history.forget_pane(side);
+                    }
                     if selected != this.observed_selection[side] {
                         this.observed_selection[side] = selected;
                         cx.notify();
@@ -438,11 +446,21 @@ impl Page {
                     }
                 },
             ));
+            subs.push(cx.subscribe(
+                editor,
+                move |page, _, edits: &gpui_kit::component::input::InputEditsEvent, cx| {
+                    if page.spec.kind == Kind::Diff {
+                        page.text_history.record(side, edits);
+                        cx.notify();
+                    }
+                },
+            ));
         }
         Self {
             spec,
             focus,
             editors,
+            text_history: Default::default(),
             sources: [Source::blank(), Source::blank()],
             registry_tree: Default::default(),
             model: None,
@@ -525,6 +543,7 @@ impl Page {
         self.cell = None;
         self.selected_cell = None;
         self.edit_history = edit_commands::History::default();
+        self.text_history = Default::default();
         self.current = None;
         self.filter = 0;
         self.modified = [false; 2];
@@ -767,6 +786,13 @@ impl Page {
             self.decorations.push(d)
         }
         self.model = Some(model);
+        if replace {
+            self.text_history.reset(
+                self.editors
+                    .each_ref()
+                    .map(|editor| editor.read(cx).text().clone()),
+            );
+        }
         if self.filter != 0 {
             self.apply_filter(cx)
         }

@@ -1562,6 +1562,16 @@ impl Render for Page {
             .on_action(cx.listener(|p, _: &ExportReport, w, cx| p.report(w, cx)))
             .key_context(self.edit_context())
             .on_action(cx.listener(|p, a: &edit_menu::EditAction, w, cx| p.run_edit(a.0, w, cx)))
+            .capture_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Undo, w, cx| {
+                    p.capture_text_history(false, w, cx)
+                }),
+            )
+            .capture_action(
+                cx.listener(|p, _: &gpui_kit::component::input::Redo, w, cx| {
+                    p.capture_text_history(true, w, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|p, _: &gpui_kit::component::input::Undo, w, cx| {
                     p.run_basic(edit_menu::Command::Undo, w, cx)

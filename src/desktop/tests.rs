@@ -198,6 +198,9 @@ fn unicode_composition_commit_undo_redo_preserves_text(cx: &mut TestAppContext) 
         input.commit_text("中文输入 🦀 e\u{301}", cx);
         assert_eq!(input.marked_text_range(cx), None);
         assert_eq!(editor.read(cx).value().as_ref(), "中文输入 🦀 e\u{301}");
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
         window.press(
             if cfg!(target_os = "macos") {
                 "cmd-z"
@@ -206,6 +209,10 @@ fn unicode_composition_commit_undo_redo_preserves_text(cx: &mut TestAppContext) 
             },
             cx,
         );
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let editor = &page.read(cx).editors[1];
         assert_eq!(editor.read(cx).value().as_ref(), "A🦀\n");
         window.press(
             if cfg!(target_os = "macos") {
@@ -215,11 +222,16 @@ fn unicode_composition_commit_undo_redo_preserves_text(cx: &mut TestAppContext) 
             },
             cx,
         );
-        assert_eq!(editor.read(cx).value().as_ref(), "中文输入 🦀 e\u{301}");
     })
     .unwrap();
     cx.run_until_parked();
-    assert!(page.read_with(cx, |p, _| p.dirty()));
+    page.read_with(cx, |p, cx| {
+        assert_eq!(
+            p.editors[1].read(cx).value().as_ref(),
+            "中文输入 🦀 e\u{301}"
+        );
+        assert!(p.dirty());
+    });
 }
 
 #[gpui_kit::test]
@@ -413,10 +425,104 @@ fn copy_block_is_undoable(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert_eq!(e.read(cx).value().as_ref(), "甲\n尾");
     })
-    .unwrap()
+    .unwrap();
+    page.read_with(cx, |p, cx| {
+        assert_eq!(p.editors[1].read(cx).value().as_ref(), "甲\n尾")
+    });
 }
+#[gpui_kit::test]
+fn comparison_undo_and_redo_follow_edits_across_both_panes(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::{Redo, Undo};
+
+    let (left, right) = ("共同行\n左侧内容\n结尾", "共同行\n右侧内容\n结尾");
+    let model = engine::compare([left.into(), right.into()], &Default::default()).unwrap();
+    let (window, page) = open(cx, model);
+    settle(cx, window);
+    let step = |cx: &mut TestAppContext, action: Box<dyn gpui_kit::Action>| {
+        cx.update_window(window.into(), |_, w, cx| w.dispatch_action(action, cx))
+            .unwrap();
+        settle(cx, window);
+    };
+    let contents = |cx: &mut TestAppContext| {
+        page.read_with(cx, |p, cx| p.editors.each_ref().map(|e| e.read(cx).value()))
+    };
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click(("block-copy", 1usize), cx)
+    })
+    .unwrap();
+    settle(cx, window);
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, left]);
+
+    cx.update_window(window.into(), |_, w, cx| {
+        let editor = page.read(cx).editors[0].clone();
+        editor.update(cx, |s, cx| {
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), w, cx);
+        });
+        w.render_frame(cx);
+        let bounds = editor.read(cx).input_bounds();
+        TestInput::new(ElementInputHandler::new(bounds, editor), w).commit_text("追加", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    let edited = format!("追加{left}");
+    assert_eq!(
+        contents(cx).each_ref().map(|s| s.as_ref()),
+        [edited.as_str(), left]
+    );
+
+    step(cx, Box::new(Undo));
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, left]);
+    cx.update_window(window.into(), |_, w, cx| {
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    settle(cx, window);
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, right]);
+    step(cx, Box::new(Redo));
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, left]);
+    step(cx, Box::new(Redo));
+    assert_eq!(
+        contents(cx).each_ref().map(|s| s.as_ref()),
+        [edited.as_str(), left]
+    );
+
+    step(cx, Box::new(Undo));
+    step(cx, Box::new(Undo));
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, right]);
+    cx.update_window(window.into(), |_, w, cx| {
+        let editor = page.read(cx).editors[0].clone();
+        editor.update(cx, |s, cx| {
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), w, cx);
+        });
+        w.render_frame(cx);
+        w.input("新", cx);
+    })
+    .unwrap();
+    settle(cx, window);
+    step(cx, Box::new(Redo));
+    assert_eq!(
+        contents(cx).each_ref().map(|s| s.as_ref()),
+        [format!("新{left}").as_str(), right]
+    );
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(240));
+    settle(cx, window);
+    cx.update_window(window.into(), |_, w, cx| w.click("different", cx))
+        .unwrap();
+    settle(cx, window);
+    step(cx, Box::new(Undo));
+    assert_eq!(contents(cx).each_ref().map(|s| s.as_ref()), [left, right]);
+}
+
 #[gpui_kit::test]
 fn shared_find_keeps_editor_tops_aligned(cx: &mut TestAppContext) {
     let (handle, page) = open(cx, fixture(100));
@@ -1492,9 +1598,11 @@ fn gutter_copy_keeps_panes_aligned_and_is_undoable(cx: &mut TestAppContext) {
             },
             cx,
         );
-        assert_eq!(editor.read(cx).value().as_ref(), right);
     })
     .unwrap();
+    page.read_with(cx, |p, cx| {
+        assert_eq!(p.editors[1].read(cx).value().as_ref(), right)
+    });
 }
 
 #[gpui_kit::test]
@@ -1749,9 +1857,14 @@ fn copy_navigation_respects_boundaries_and_waits_for_the_new_model(cx: &mut Test
             },
             cx,
         );
-        assert_eq!(editor.read(cx).value().as_ref(), "a\nL\nb\nc\nd\nR2\ne\n");
     })
     .unwrap();
+    page.read_with(cx, |p, cx| {
+        assert_eq!(
+            p.editors[1].read(cx).value().as_ref(),
+            "a\nL\nb\nc\nd\nR2\ne\n"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -2112,11 +2225,23 @@ fn edit_menu_copies_selected_lines_and_converts_line_endings_undoably(cx: &mut T
     })
     .unwrap();
     settle(cx, window);
-    cx.update_window(window.into(),|_,w,cx|{
-        page.update(cx,|p,cx|p.run_edit(Command::Convert(crate::textops::ConvertMode::ToCr),w,cx));
-        assert_eq!(right.read(cx).value().as_ref(),"a\réxtra\rb\r");
+    cx.update_window(window.into(), |_, w, cx| {
+        page.update(cx, |p, cx| {
+            p.run_edit(Command::Convert(crate::textops::ConvertMode::ToCr), w, cx)
+        });
+        assert_eq!(right.read(cx).value().as_ref(), "a\réxtra\rb\r");
         w.render_frame(cx);
-        w.press(if cfg!(target_os="macos"){"cmd-z"}else{"ctrl-z"},cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.update_window(window.into(),|_,w,cx|{
         assert_eq!(right.read(cx).value().as_ref(),"a\néxtra\nb\n");
         let entries=edit_menu::items(Some(super::Kind::Diff),|c|page.read(cx).edit_enabled(c,w,cx));
         assert!(entries.iter().any(|item|matches!(item,edit_menu::Item::Group(_,children) if children.iter().any(|item|matches!(item,edit_menu::Item::Group(..))))));
