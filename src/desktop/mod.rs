@@ -1045,7 +1045,7 @@ impl Desktop {
                                     .cursor_pointer()
                                     .hover(|d| d.bg(t.secondary))
                                     .child(icon(name).size(px(29.)).text_color(rgb(color)))
-                                    .child(div().text_center().h(px(40.)).child(title))
+                                    .child(div().w_full().text_center().child(title))
                                     .on_click(
                                         cx.listener(move |this, _, w, cx| this.choose(k, w, cx)),
                                     )
